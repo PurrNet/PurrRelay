@@ -1,4 +1,6 @@
-WIP
+# PurrRelay
+
+PurrRelay connects players of a PurrNet game when they can't reach each other directly. PurrNet hosts it for free at [purrnet.dev/free/relay](https://purrnet.dev/free/relay). This repository is for running it on your own servers.
 
 **PurrBalancer** registers the rooms and lets user know of all servers
 
