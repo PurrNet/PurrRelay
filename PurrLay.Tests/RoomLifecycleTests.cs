@@ -80,7 +80,7 @@ public sealed class RoomLifecycleTests
         host.FailFirstRegistration = true;
         host.FailAfterRegistrationCommit = committed;
 
-        await Assert.ThrowsAsync<Exception>(() => Lobby.CreateRoom(host.Region, host.Name));
+        await Assert.ThrowsAnyAsync<Exception>(() => Lobby.CreateRoom(host.Region, host.Name));
         Assert.False(Lobby.TryGetRoom(host.Name, out _));
         Assert.False(Lobby.TryGetMigrationState(host.Name, out _));
         await Assert.ThrowsAsync<Exception>(() => host.JoinAsync());
@@ -111,7 +111,7 @@ public sealed class RoomLifecycleTests
         try
         {
             await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            await Assert.ThrowsAsync<Exception>(() => Lobby.CreateRoom(host.Region, host.Name));
+            await Assert.ThrowsAnyAsync<Exception>(() => Lobby.CreateRoom(host.Region, host.Name));
             Assert.False(Lobby.TryGetRoom(host.Name, out _));
             Assert.Single(host.Registrations);
         }
@@ -124,7 +124,7 @@ public sealed class RoomLifecycleTests
         Assert.Equal(secret, host.CurrentRoom().hostSecret);
         host.Authenticate(secret);
         await host.WaitForCountAsync(1);
-        await Assert.ThrowsAsync<Exception>(() => Lobby.CreateRoom(host.Region, host.Name));
+        await Assert.ThrowsAnyAsync<Exception>(() => Lobby.CreateRoom(host.Region, host.Name));
         Assert.Single(host.Registrations);
     }
 

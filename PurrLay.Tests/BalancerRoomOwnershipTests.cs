@@ -75,7 +75,7 @@ public sealed class BalancerRoomOwnershipTests
 
         await host.SendAsync(host.RoomRequest("/registerRoom", second, first));
         response = await BalancerApi.OnRequest(host.RoomRequest("/registerRoom", first));
-        Assert.Equal(HttpStatusCode.Conflict, response.status);
+        Assert.Equal(HttpStatusCode.Gone, response.status);
         Assert.NotNull(await host.ListedRoomAsync());
     }
 

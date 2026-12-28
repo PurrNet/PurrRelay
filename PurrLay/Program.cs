@@ -104,11 +104,15 @@ internal static class Program
             (ssl == "true" ? "https://" : "http://") + domain + urlPort);
     }
 
-    static async void RegisterRelayToBalancer()
+    internal static async Task RegisterRelayToBalancer(CancellationToken stop = default, TimeSpan? interval = null)
     {
         try
         {
-            const int SECONDS_BETWEEN_REGISTRATION_ATTEMPTS = 30;
+            // The balancer removes a relay that misses a ping 45 s after its last heartbeat. One that failed is sent
+            // again soon, and gives up early enough to leave time for the next.
+            var betweenHeartbeats = interval ?? TimeSpan.FromSeconds(15);
+            var beforeRetry = interval ?? TimeSpan.FromSeconds(3);
+            var heartbeatTimeout = TimeSpan.FromSeconds(10);
 
             if (!Env.TryGetValue("BALANCER_URL", out var balancer) || balancer == null)
             {
@@ -145,11 +149,16 @@ internal static class Program
                 region = region
             };
 
-            while (true)
+            // The balancer's name for this relay's stay in its registry. Another one means it may have lost our rooms.
+            string? registration = null;
+            var registeringRooms = Task.CompletedTask;
+
+            while (!stop.IsCancellationRequested)
             {
+                var registered = false;
                 try
                 {
-                    using var client = new HttpClient();
+                    using var client = new HttpClient { Timeout = heartbeatTimeout };
                     client.DefaultRequestHeaders.Add("internal_key_secret", SECRET_INTERNAL);
 
                     var administrationRevision = RelayDeployment.AdministrationRevision;
@@ -157,22 +166,40 @@ internal static class Program
                     server.draining = RelayDeployment.Draining;
                     var serverJson = JsonConvert.SerializeObject(server);
                     using var content = new StringContent(serverJson, Encoding.UTF8, "application/json");
-                    using var response = await client.PostAsync($"{balancer}/registerServer", content);
+                    using var response = await client.PostAsync($"{balancer}/registerServer", content, stop);
 
-                    if (!response.IsSuccessStatusCode)
+                    registered = response.IsSuccessStatusCode;
+                    if (!registered)
                         await Console.Error.WriteLineAsync(
                             $"Failed to register server: [{response.StatusCode}] {await response.Content.ReadAsStringAsync()}");
                     else
-                        RelayDeployment.ApplyRegistrationResponse(JObject.Parse(await response.Content.ReadAsStringAsync()), administrationRevision);
+                    {
+                        var answer = JObject.Parse(await response.Content.ReadAsStringAsync(stop));
+                        RelayDeployment.ApplyRegistrationResponse(answer, administrationRevision);
+                        // Without one: a balancer from before it, or one that has retired this process
+                        if (answer["registration"]?.Type == JTokenType.String)
+                        {
+                            var current = answer.Value<string>("registration");
+                            if (current != registration)
+                                Lobby.MarkRoomsForgotten();
+                            registration = current;
+                        }
+                    }
                 }
+                catch (OperationCanceledException) when (stop.IsCancellationRequested) { break; }
                 catch (Exception e)
                 {
                     await Console.Error.WriteLineAsync($"Error registering server: {e.Message}\n{e.StackTrace}");
                 }
 
-                await Task.Delay(SECONDS_BETWEEN_REGISTRATION_ATTEMPTS * 1000);
+                // Off the heartbeat's path. What one run could not deliver, the next does.
+                if (registered && registeringRooms.IsCompleted)
+                    registeringRooms = Lobby.RegisterRoomsAgain();
+
+                await Task.Delay(registered ? betweenHeartbeats : beforeRetry, stop);
             }
         }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
         catch (Exception e)
         {
             await Console.Error.WriteLineAsync($"Error registering server: {e.Message}\n{e.StackTrace}");
@@ -241,7 +268,7 @@ internal static class Program
             // Bind before the first registration.
             var serving = RelayHttpServer.Start(() => new Webserver(settings, HandleRouting),
                 settings.Ssl.Enable || host is not ("+" or "*" or "127.0.0.1") ? null : port);
-            RegisterRelayToBalancer();
+            _ = RegisterRelayToBalancer();
             
             // Start empty room cleanup task
             _ = Lobby.StartEmptyRoomCleanupTask();

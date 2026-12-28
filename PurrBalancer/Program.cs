@@ -1,6 +1,7 @@
 ﻿using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography.X509Certificates;
+using System.Text;
 using WatsonWebserver;
 using WatsonWebserver.Core;
 
@@ -34,11 +35,25 @@ internal static class Program
     private static async Task HandleError(HttpContextBase context, Exception ex)
     {
         await Console.Error.WriteLineAsync($"Error handling request: {ex.Message}\n{ex.StackTrace}");
-        string message = $"{ex.Message}\n{ex.StackTrace}";
+        // The message, never the stack trace: that is only logged
+        var message = Encoding.UTF8.GetBytes(ex.Message);
         context.Response.StatusCode = (int)HttpStatusCode.InternalServerError;
         context.Response.ContentType = "text/plain";
         context.Response.ContentLength = message.Length;
         await context.Response.Send(message);
+    }
+
+    const string LocalDevelopmentSecret = "PURRNET";
+
+    /// <summary>
+    /// The internal secret to use. Locally a missing one means the well-known development secret. On Fly that would let
+    /// anyone register relays and read room secrets, so the balancer refuses to start.
+    /// </summary>
+    internal static string ResolveInternalSecret(string? secret, bool onFly)
+    {
+        if (onFly && (string.IsNullOrEmpty(secret) || secret == LocalDevelopmentSecret))
+            throw new InvalidOperationException("SECRET must be set to a secret shared with the relays on Fly");
+        return string.IsNullOrEmpty(secret) ? LocalDevelopmentSecret : secret;
     }
 
     static void Main(string[] args)
@@ -64,8 +79,9 @@ internal static class Program
             var host = Env.TryGetValueOrDefault("HOST", "localhost");
             var port = Env.TryGetIntOrDefault("PORT", 8080);
 
-            if (Env.TryGetValue("SECRET", out var secret) && secret != null)
-                SECRET_INTERNAL = secret;
+            Env.TryGetValue("SECRET", out var secret);
+            SECRET_INTERNAL = ResolveInternalSecret(secret,
+                !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("FLY_APP_NAME")));
             HTTPRestAPI.ConfigureDeployment();
 
             var machine = Env.TryGetValueOrDefault("FLY_MACHINE_ID", "");

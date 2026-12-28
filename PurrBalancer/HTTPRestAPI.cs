@@ -21,83 +21,103 @@ public static partial class HTTPRestAPI
     private static readonly Dictionary<string, string> _lastRelayInstanceIds = new();
     private static readonly Dictionary<string, HashSet<string>> _retiredRelayInstanceIds = new();
 
+    // Both guarded by _relayServers, keyed by relay endpoint. Not in the checkpoint: a balancer that starts again names
+    // new registrations, so the relays send their rooms again, which changes nothing for the rooms it still has.
+    private static readonly Dictionary<string, long> _relayLastSeen = new(StringComparer.Ordinal);
+    private static readonly Dictionary<string, string> _relayRegistrations = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// A relay that sent a heartbeat this recently is alive whatever one ping says (relays send one every 15 s).
+    /// Removing a relay forgets every room it holds, so one slow ping must not do that.
+    /// </summary>
+    internal static readonly TimeSpan HeartbeatGrace = TimeSpan.FromSeconds(45);
+
     public static async void StartHealthCheckService()
+    {
+        const int SECONDS_BETWEEN_CHECKS = 30;
+        using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
+
+        while (true)
+        {
+            try
+            {
+                await Task.Delay(SECONDS_BETWEEN_CHECKS * 1000);
+                await CheckRelaysAsync(client, HeartbeatGrace);
+            }
+            catch (Exception e)
+            {
+                await Console.Error.WriteLineAsync($"Error StartHealthCheckService: {e.Message}\n{e.StackTrace}");
+            }
+        }
+    }
+
+    /// <summary>Pings every relay and removes those that do not answer and have sent no heartbeat within <paramref name="grace"/>.</summary>
+    internal static async Task CheckRelaysAsync(HttpClient client, TimeSpan grace)
+    {
+        RelayServer[] relays;
+        lock (_relayServers)
+            relays = _relayServers.ToArray();
+        await Task.WhenAll(relays.Select(relay => CheckRelayAsync(client, relay, grace)));
+    }
+
+    private static async Task CheckRelayAsync(HttpClient client, RelayServer relay, TimeSpan grace)
     {
         try
         {
-            const int SECONDS_BETWEEN_CHECKS = 30;
-            using var client = new HttpClient();
+            using var response = await client.GetAsync($"{relay.apiEndpoint}/ping");
+            if (response.IsSuccessStatusCode)
+                return;
+        }
+        catch { /* No answer */ }
 
-            while (true)
+        lock (StateGate)
+        {
+            if (!IsAuthority)
+                return;
+            lock (_relayServers)
             {
-                await Task.Delay(SECONDS_BETWEEN_CHECKS * 1000);
+                var index = _relayServers.FindIndex(server => server.apiEndpoint == relay.apiEndpoint &&
+                    string.Equals(server.instanceId, relay.instanceId, StringComparison.Ordinal));
+                if (index < 0)
+                    return;
 
-                int relayCount;
-
-                lock (_relayServers)
+                // Restored from a checkpoint and not heard since: the grace starts now
+                var now = Environment.TickCount64;
+                _relayLastSeen.TryAdd(relay.apiEndpoint, now);
+                var silence = TimeSpan.FromMilliseconds(now - _relayLastSeen[relay.apiEndpoint]);
+                if (silence < grace)
                 {
-                    relayCount = _relayServers.Count;
-                    if (relayCount == 0)
-                        continue;
+                    Console.WriteLine($"PurrBalancer: Server `{relay.apiEndpoint}` missed a ping; kept, last heard {silence.TotalSeconds:0} s ago");
+                    return;
                 }
 
-                for (var index = 0; index < relayCount; index++)
-                {
-                    string endpoint;
-                    string? relayInstanceId;
-                    lock (_relayServers)
-                    {
-                        relayCount = _relayServers.Count;
-                        if (index >= relayCount)
-                            break;
-                        endpoint = _relayServers[index].apiEndpoint;
-                        relayInstanceId = _relayServers[index].instanceId;
-                    }
-
-                    bool success;
-
-                    try
-                    {
-                        using var res = await client.GetAsync($"{endpoint}/ping");
-                        success = res.IsSuccessStatusCode;
-                    }
-                    catch
-                    {
-                        success = false;
-                    }
-
-                    if (!success)
-                    {
-                        lock (StateGate)
-                        {
-                            if (!IsAuthority)
-                                continue;
-                            lock (_relayServers)
-                            {
-                                for (var i = 0; i < _relayServers.Count; i++)
-                                {
-                                    if (_relayServers[i].apiEndpoint == endpoint &&
-                                        string.Equals(_relayServers[i].instanceId, relayInstanceId, StringComparison.Ordinal))
-                                    {
-                                        _relayServers.RemoveAt(i);
-                                        RemoveRoomsForServerEndpoint(endpoint);
-                                        PersistCheckpoint();
-                                        index--;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-
-                        await Console.Error.WriteLineAsync($"PurrBalancer: Server `{endpoint}` is down");
-                    }
-                }
+                RemoveServerUnderLock(index);
+                PersistCheckpoint();
             }
         }
-        catch (Exception e)
-        {
-            await Console.Error.WriteLineAsync($"Error StartHealthCheckService: {e.Message}\n{e.StackTrace}");
-        }
+
+        await Console.Error.WriteLineAsync($"PurrBalancer: Server `{relay.apiEndpoint}` is down");
+    }
+
+    private static void RemoveServerUnderLock(int index)
+    {
+        var endpoint = _relayServers[index].apiEndpoint;
+        _relayServers.RemoveAt(index);
+        _relayLastSeen.Remove(endpoint);
+        _relayRegistrations.Remove(endpoint);
+        RemoveRoomsForServerEndpoint(endpoint);
+    }
+
+    /// <summary>
+    /// Accepts a heartbeat. The answer names the relay's stay in the registry: another name than the last one tells
+    /// the relay that this balancer may have forgotten its rooms, and it registers them again.
+    /// </summary>
+    private static ApiResponse HeartbeatAcceptedUnderLock(RelayServer server)
+    {
+        _relayLastSeen[server.apiEndpoint] = Environment.TickCount64;
+        if (!_relayRegistrations.TryGetValue(server.apiEndpoint, out var registration))
+            _relayRegistrations.Add(server.apiEndpoint, registration = Guid.NewGuid().ToString("N"));
+        return ServerRegistrationAccepted(server, registration);
     }
 
     static bool TryGetServer(string region, out RelayServer server)
@@ -174,6 +194,26 @@ public static partial class HTTPRestAPI
         {
             await Console.Error.WriteLineAsync($"Error StartEmptyRoomCleanupService: {e.Message}\n{e.StackTrace}");
         }
+    }
+
+    // Room instances that have ended, and when. A registration that was on its way when the room ended may arrive
+    // later: it would list the room again with nobody left to unregister it. Guarded by _roomsLock.
+    private static readonly Dictionary<string, long> _closedRooms = new(StringComparer.Ordinal);
+    private static readonly Queue<(string instanceId, long closedAt)> _closedRoomsByAge = new();
+    private static readonly TimeSpan ClosedRoomMemory = TimeSpan.FromHours(1);
+
+    static void CloseRoomInstanceUnderLock(string? instanceId)
+    {
+        if (string.IsNullOrEmpty(instanceId))
+            return;
+        var now = Environment.TickCount64;
+        while (_closedRoomsByAge.TryPeek(out var oldest) && now - oldest.closedAt > ClosedRoomMemory.TotalMilliseconds)
+        {
+            _closedRoomsByAge.Dequeue();
+            _closedRooms.Remove(oldest.instanceId);
+        }
+        if (_closedRooms.TryAdd(instanceId, now))
+            _closedRoomsByAge.Enqueue((instanceId, now));
     }
 
     static bool TryGetRoomServer(string roomName, out RelayServer server)
@@ -376,7 +416,7 @@ public static partial class HTTPRestAPI
         }
         catch (Exception e)
         {
-            throw new Exception("Invalid response " + e.Message + "\n" + e.StackTrace);
+            throw new Exception("Invalid response " + e.Message);
         }
     }
 
@@ -408,10 +448,10 @@ public static partial class HTTPRestAPI
             client.DefaultRequestHeaders.Add(name, value);
     }
 
+    private const int PAGE_SIZE = 50;
+
     private static Task<ApiResponse> SearchRooms(HttpRequestBase req)
     {
-        const int PAGE_SIZE = 50;
-
         if (req.Method != WatsonWebserver.Core.HttpMethod.GET)
             return Task.FromResult(new ApiResponse(HttpStatusCode.NoContent));
 
@@ -420,15 +460,18 @@ public static partial class HTTPRestAPI
         if (!int.TryParse(pageNumberStr, out var pg))
             throw new Exception("PurrBalancer_SearchRooms: Invalid page");
 
-        int startIdx = pg * PAGE_SIZE;
+        if (pg < 0)
+            return Task.FromResult(ApiResponse.FromError("Invalid page", HttpStatusCode.BadRequest));
+
         var response = new JObject();
         var servers = new JArray();
 
         lock (_roomsLock)
         {
-            for (int i = startIdx; i < _rooms.Count; ++i)
+            var start = (long)pg * PAGE_SIZE;
+            for (var i = start; i < Math.Min(_rooms.Count, start + PAGE_SIZE); ++i)
             {
-                servers.Add(JObject.FromObject(_rooms[i]));
+                servers.Add(JObject.FromObject(_rooms[(int)i]));
             }
 
             response.Add("results", servers);
@@ -436,6 +479,8 @@ public static partial class HTTPRestAPI
         }
         return Task.FromResult(new ApiResponse(response));
     }
+
+    private const string RoomConflictType = "application/vnd.purrnet.room-conflict+json";
 
     private static async Task<ApiResponse> AllocateRoom(HttpRequestBase req)
     {
@@ -467,6 +512,17 @@ public static partial class HTTPRestAPI
         {
             var content = resp.Content.ReadAsByteArrayAsync();
             var contentStr = Encoding.UTF8.GetString(content.Result);
+            if (resp.StatusCode == HttpStatusCode.Conflict && TryParseRelayError(contentStr, out var conflict) &&
+                (string?)conflict["code"] is "room_in_use" or "room_already_registered")
+            {
+                // A name that is taken, told apart from an outage for a client that asks for it with a header browsers
+                // may send without a preflight. Others get the error they always got.
+                var accepts = req.RetrieveHeaderValue("Accept")?.Split(',')
+                    .Any(type => type.Trim().Equals(RoomConflictType, StringComparison.OrdinalIgnoreCase)) == true;
+                if (accepts)
+                    return new ApiResponse(new JObject { ["error"] = conflict["error"], ["code"] = conflict["code"] }, HttpStatusCode.Conflict);
+                throw new Exception((string?)conflict["error"]);
+            }
             throw new Exception(contentStr);
         }
 
@@ -477,7 +533,7 @@ public static partial class HTTPRestAPI
         }
         catch (Exception e)
         {
-            throw new Exception("Invalid response " + e.Message + "\n" + e.StackTrace);
+            throw new Exception("Invalid response " + e.Message);
         }
     }
 
@@ -519,7 +575,7 @@ public static partial class HTTPRestAPI
         }
         catch (Exception e)
         {
-            throw new Exception("Invalid response " + e.Message + "\n" + e.StackTrace);
+            throw new Exception("Invalid response " + e.Message);
         }
     }
 
@@ -538,6 +594,7 @@ public static partial class HTTPRestAPI
 
         lock (_roomsLock)
         {
+            CloseRoomInstanceUnderLock(instanceId);
             if (MatchesRoomOwnerUnderLock(name, relayEndpoint, instanceId))
                 RemoveRoomUnderLock(name);
         }
@@ -657,6 +714,9 @@ public static partial class HTTPRestAPI
 
             lock (_roomsLock)
             {
+                if (!string.IsNullOrEmpty(instanceId) && _closedRooms.ContainsKey(instanceId))
+                    return ApiResponse.FromError("PurrBalancer: Room has ended", HttpStatusCode.Gone);
+
                 if (_roomToServerEndpoint.TryGetValue(name, out var existingEndpoint))
                 {
                     var sameEndpoint = string.Equals(existingEndpoint, server.apiEndpoint, StringComparison.Ordinal);
@@ -677,12 +737,16 @@ public static partial class HTTPRestAPI
                     if (!sameEndpoint || !newIsVersioned ||
                         (!replacesExpectedInstance && !upgradesEmptyLegacyRoom))
                     {
-                        return ApiResponse.FromError("PurrBalancer: Room already registered", HttpStatusCode.Conflict);
+                        return new ApiResponse(new JObject
+                        {
+                            ["error"] = "PurrBalancer: Room already registered", ["code"] = "room_already_registered"
+                        }, HttpStatusCode.Conflict);
                     }
 
                     RemoveRoomUnderLock(name);
                 }
 
+                CloseRoomInstanceUnderLock(previousInstanceId);
                 _roomToRegion.Add(name, region);
                 _roomToServerEndpoint.Add(name, server.apiEndpoint);
                 if (!string.IsNullOrEmpty(instanceId))
@@ -750,18 +814,20 @@ public static partial class HTTPRestAPI
                     server.draining |= _relayServers[i].draining || _drainingRelayEndpoints.Contains(server.apiEndpoint);
                     if (IsDesiredActiveRelay(server)) server.draining = false;
                     if (!string.Equals(_relayServers[i].instanceId, server.instanceId, StringComparison.Ordinal))
+                    {
                         RemoveRoomsForServerEndpoint(server.apiEndpoint);
+                        _relayRegistrations.Remove(server.apiEndpoint);
+                    }
                     _relayServers[i] = server;
-                    return ServerRegistrationAccepted(server);
+                    return HeartbeatAcceptedUnderLock(server);
                 }
             }
 
             server.draining |= _drainingRelayEndpoints.Contains(server.apiEndpoint);
             if (IsDesiredActiveRelay(server)) server.draining = false;
             _relayServers.Add(server);
+            return HeartbeatAcceptedUnderLock(server);
         }
-
-        return ServerRegistrationAccepted(server);
     }
 
     private static ApiResponse UnregisterServer(HttpRequestBase req)
@@ -789,8 +855,7 @@ public static partial class HTTPRestAPI
                         return RoomMutationAccepted();
                     }
 
-                    _relayServers.RemoveAt(i);
-                    RemoveRoomsForServerEndpoint(server.apiEndpoint);
+                    RemoveServerUnderLock(i);
                     break;
                 }
             }

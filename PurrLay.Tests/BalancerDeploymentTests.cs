@@ -326,7 +326,7 @@ public sealed class BalancerDeploymentTests
     {
         private readonly JObject _snapshot = Snapshot();
         private readonly Dictionary<FieldInfo, object?> _fields = typeof(Api).GetFields(BindingFlags.Static | BindingFlags.NonPublic)
-            .Where(field => !field.IsInitOnly).ToDictionary(field => field, field => field.GetValue(null));
+            .Where(field => !field.IsInitOnly && !field.IsLiteral).ToDictionary(field => field, field => field.GetValue(null));
         private readonly Dictionary<string, string?> _environment = new();
 
         public StateScope()

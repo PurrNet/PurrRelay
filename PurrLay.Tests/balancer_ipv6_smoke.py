@@ -24,7 +24,7 @@ def docker(*args):
 
 def request(url, path, body=None, headers=None):
     data = json.dumps(body).encode() if body is not None else None
-    values = {"internal_key_secret": "PURRNET", **(headers or {})}
+    values = {"internal_key_secret": "smoke-secret", **(headers or {})}
     if data is not None:
         values["Content-Type"] = "application/json"
     with urllib.request.urlopen(urllib.request.Request(url + path, data, values), timeout=3) as response:
@@ -63,7 +63,7 @@ def main():
         containers.append(container)
         command = ["run", "--detach", "--name", container, "--network", network,
                    "--publish", "127.0.0.1::8080", "--env", "HOST=+", "--env", "PORT=8080",
-                   "--env", "SECRET=PURRNET", "--env", f"FLY_MACHINE_ID={name}",
+                   "--env", "SECRET=smoke-secret", "--env", f"FLY_MACHINE_ID={name}",
                    "--env", f"FLY_APP_NAME={app}", "--env", "BALANCER_STATE_PATH=/tmp/state.json"]
         if name in addresses:
             command += ["--ip6", addresses[name]]
@@ -85,7 +85,7 @@ def main():
         output = docker("run", "--rm", "--network", network, "--entrypoint", "curl", args.probe_image,
                         "--noproxy", "*", "--silent", "--show-error", "--fail", "--max-time", "5",
                         "--resolve", f"{hosts[name]}:8080:[{addresses[name]}]",
-                        "--header", "internal_key_secret: PURRNET", f"http://{hosts[name]}:8080{path}")
+                        "--header", "internal_key_secret: smoke-secret", f"http://{hosts[name]}:8080{path}")
         return json.loads(output)
 
     try:

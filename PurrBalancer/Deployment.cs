@@ -1,4 +1,5 @@
 using System.Net;
+using System.Security.Cryptography;
 using System.Text;
 using Newtonsoft.Json.Linq;
 using WatsonWebserver.Core;
@@ -213,7 +214,9 @@ public static partial class HTTPRestAPI
     }
 
     private static bool IsAuthenticated(HttpRequestBase req) =>
-        string.Equals(req.RetrieveHeaderValue("internal_key_secret"), Program.SECRET_INTERNAL, StringComparison.Ordinal);
+        CryptographicOperations.FixedTimeEquals(
+            SHA256.HashData(Encoding.UTF8.GetBytes(req.RetrieveHeaderValue("internal_key_secret") ?? "")),
+            SHA256.HashData(Encoding.UTF8.GetBytes(Program.SECRET_INTERNAL)));
 
     private static bool IsRegistryMutation(string path) => path is
         "/registerServer" or "/unregisterServer" or "/registerRoom" or "/unregisterRoom" or "/updateConnectionCount";

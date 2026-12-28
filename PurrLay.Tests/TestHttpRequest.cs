@@ -21,7 +21,8 @@ internal sealed class TestHttpRequest : HttpRequestBase
     public override string DataAsString => Encoding.UTF8.GetString(DataAsBytes);
     public override Task<Chunk> ReadChunk(CancellationToken token = default) => throw new NotSupportedException();
     public override bool HeaderExists(string key) => Headers[key] != null;
-    public override bool QuerystringExists(string key) => false;
+    public override bool QuerystringExists(string key) => RetrieveQueryValue(key) != null;
     public override string RetrieveHeaderValue(string key) => Headers[key]!;
-    public override string RetrieveQueryValue(string key) => null!;
+    public override string RetrieveQueryValue(string key) =>
+        System.Web.HttpUtility.ParseQueryString(new Uri(Url.Full).Query)[key]!;
 }

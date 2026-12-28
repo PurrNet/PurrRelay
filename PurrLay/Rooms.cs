@@ -3,6 +3,8 @@ using PurrBalancer;
 
 namespace PurrLay;
 
+internal sealed class RoomInUseException() : Exception("Room already exists");
+
 public class Room
 {
     public string? name;
@@ -23,12 +25,19 @@ public class Room
     /// <summary>When a client last asked to take over and was refused, because the host still counted as connected.</summary>
     internal DateTime? takeoverRefusedAt;
     internal string instanceId = Guid.NewGuid().ToString("N");
-    internal string? previousInstanceId;
+    /// <summary>
+    /// The instances this one replaces that the balancer may still have, oldest first. Several only when registrations
+    /// got no answer; empty once this one's did.
+    /// </summary>
+    internal string[] predecessors = [];
     internal bool registered;
     internal bool registrationInProgress;
     internal bool removed;
     internal bool removalInProgress;
     internal long countSequence;
+    internal string region = "";
+    /// <summary>The balancer may have forgotten this room: see <see cref="Lobby.RegisterRoomsAgain"/>.</summary>
+    internal bool forgotten;
 }
 
 public readonly struct MigrationRoomSnapshot
@@ -115,7 +124,7 @@ public static class Lobby
                     throw new Exception("Room creation already in progress");
 
                 if (Transport.HasAdmittedPlayers(existing.roomId))
-                    throw new Exception("Room already exists");
+                    throw new RoomInUseException();
             }
 
             if (existing != null && !existing.registered && !existing.removed)
@@ -127,15 +136,19 @@ public static class Lobby
                 room = new Room
                 {
                     name = name,
+                    region = region,
                     hostSecret = NewSecret(),
                     clientSecret = NewSecret(),
                     createdAt = DateTime.UtcNow,
                     roomId = (ulong)Interlocked.Increment(ref _roomIdCounter) - 1,
                     emptySince = DateTime.UtcNow,
-                    previousInstanceId = existing?.instanceId
+                    predecessors = existing == null ? [] : [.. existing.predecessors, existing.instanceId]
                 };
                 if (existing != null)
                 {
+                    // Over: ReportCount or RegisterRoomsAgain may still hold it
+                    existing.registered = false;
+                    existing.removed = true;
                     evicted = Transport.RemoveClientsAwaitingHost(existing.roomId);
                     Transport.RemoveEmptyRoomState(existing.roomId);
                     _roomIdToName.Remove(existing.roomId);
@@ -154,9 +167,17 @@ public static class Lobby
 
         try
         {
-            await HTTPRestAPI.RegisterRoom(region, name, room.instanceId, room.previousInstanceId);
+            // A registration names one predecessor. An older one the balancer may still have goes first.
+            while (room.predecessors.Length > 1)
+            {
+                await HTTPRestAPI.unegisterRoom(name, room.predecessors[0]);
+                room.predecessors = room.predecessors[1..];
+            }
+
+            await HTTPRestAPI.RegisterRoom(region, name, room.instanceId, room.predecessors.LastOrDefault());
             lock (_roomLock)
             {
+                room.predecessors = [];
                 room.registered = true;
                 room.registrationInProgress = false;
                 room.createdAt = DateTime.UtcNow;
@@ -319,7 +340,7 @@ public static class Lobby
             if (_roomIdToName.TryGetValue(roomId, out var name) && _room.TryGetValue(name, out var room) && room.registered)
             {
                 Transport.TryGetRoomPlayerCount(roomId, out newPlayerCount);
-                FireAndForget(HTTPRestAPI.updateConnectionCount(name, newPlayerCount, room.instanceId, ++room.countSequence),
+                FireAndForget(ReportCount(room, newPlayerCount, ++room.countSequence),
                     $"updateConnectionCount for room '{name}'");
 
                 // Track when room becomes empty
@@ -333,6 +354,94 @@ public static class Lobby
                 }
             }
         }
+    }
+
+    static readonly TimeSpan CountRetryDelay = TimeSpan.FromSeconds(3);
+
+    /// <summary>
+    /// Sends a room's player count until the balancer has it or a newer one replaces it. Only changes are sent, so a
+    /// lost count would stay wrong until the next player comes or goes.
+    /// </summary>
+    static async Task ReportCount(Room room, int count, long sequence)
+    {
+        for (var attempt = 1;; attempt++)
+        {
+            try
+            {
+                await HTTPRestAPI.updateConnectionCount(room.name!, count, room.instanceId, sequence);
+                return;
+            }
+            catch (Exception e) when (IsTransient(e))
+            {
+                if (attempt == 1)
+                    await Console.Error.WriteLineAsync($"Player count of room '{room.name}' not delivered, retrying: {e.Message}");
+            }
+
+            await Task.Delay(CountRetryDelay);
+            lock (_roomLock)
+                if (room.removed || room.countSequence != sequence)
+                    return;
+        }
+    }
+
+    /// <summary>The balancer was not reached or could not answer; anything else is a refusal that a retry would repeat.</summary>
+    static bool IsTransient(Exception e) => e is OperationCanceledException or IOException ||
+        e is HttpRequestException { StatusCode: null or System.Net.HttpStatusCode.TooManyRequests or >= System.Net.HttpStatusCode.InternalServerError };
+
+    /// <summary>The balancer may have lost every room of this relay: it removed the relay, or started without its state.</summary>
+    internal static void MarkRoomsForgotten()
+    {
+        lock (_roomLock)
+            foreach (var room in _room.Values)
+                room.forgotten = true;
+    }
+
+    /// <summary>
+    /// Registers the rooms marked by <see cref="MarkRoomsForgotten"/> that are still open, each followed by its player
+    /// count. To a balancer that still has a room this changes nothing. A room that is not taken stays marked for the
+    /// next run, after the next heartbeat: another relay's room may have its name until then. Never throws.
+    /// </summary>
+    internal static async Task RegisterRoomsAgain()
+    {
+        Room[] rooms;
+        lock (_roomLock)
+            rooms = _room.Values.Where(room => room.forgotten && room.registered).ToArray();
+        if (rooms.Length == 0)
+            return;
+
+        int restored = 0, refused = 0;
+        string? problem = null;
+        var linkLost = false;
+        await Parallel.ForEachAsync(rooms, new ParallelOptions { MaxDegreeOfParallelism = 8 }, async (room, _) =>
+        {
+            if (Volatile.Read(ref linkLost))
+                return;
+            lock (_roomLock)
+            {
+                if (!room.registered)
+                    return;
+                // Before the call: a mark set while it is out must stay
+                room.forgotten = false;
+            }
+
+            try
+            {
+                await HTTPRestAPI.RegisterRoom(room.region, room.name!, room.instanceId, again: true);
+                UpdateRoomPlayerCount(room.roomId, 0);
+                Interlocked.Increment(ref restored);
+            }
+            catch (Exception e)
+            {
+                lock (_roomLock)
+                    room.forgotten = true;
+                if (e is OperationCanceledException or HttpRequestException { StatusCode: null })
+                    Volatile.Write(ref linkLost, true);
+                Interlocked.Increment(ref refused);
+                Volatile.Write(ref problem, e.Message);
+            }
+        });
+        Console.WriteLine($"Registered {restored} room(s) again" +
+                          (refused == 0 ? "" : $"; {refused} not taken, trying again after the next heartbeat: {problem}"));
     }
 
     public static void RemoveRoom(ulong roomId)
@@ -358,8 +467,8 @@ public static class Lobby
         try
         {
             await HTTPRestAPI.unegisterRoom(room.name!, room.instanceId);
-            if (room.previousInstanceId != null)
-                await HTTPRestAPI.unegisterRoom(room.name!, room.previousInstanceId);
+            foreach (var predecessor in room.predecessors)
+                await HTTPRestAPI.unegisterRoom(room.name!, predecessor);
             lock (_roomLock)
             {
                 if (_room.TryGetValue(room.name!, out var current) && ReferenceEquals(current, room))

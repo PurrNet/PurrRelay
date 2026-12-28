@@ -83,12 +83,19 @@ public static class HTTPRestAPI
         }
     }
 
-    public static async Task RegisterRoom(string region, string roomName, string? instanceId = null, string? previousInstanceId = null)
+    /// <summary>How long a call about a room may take before it counts as lost and is sent again.</summary>
+    static readonly TimeSpan RoomCallTimeout = TimeSpan.FromSeconds(10);
+
+    /// <param name="again">The room was registered before (<see cref="Lobby.RegisterRoomsAgain"/>): nobody waits for the answer.</param>
+    public static async Task RegisterRoom(string region, string roomName, string? instanceId = null, string? previousInstanceId = null,
+        bool again = false)
     {
         if (!Env.TryGetValue("BALANCER_URL", out var balancerUrl))
             throw new Exception("Missing `BALANCER_URL` env variable");
 
         using HttpClient client = new();
+        if (again)
+            client.Timeout = RoomCallTimeout;
 
         client.DefaultRequestHeaders.Add("name", roomName);
         client.DefaultRequestHeaders.Add("region", region);
@@ -105,7 +112,7 @@ public static class HTTPRestAPI
 
         if (!response.IsSuccessStatusCode)
         {
-            throw new Exception(await response.Content.ReadAsStringAsync());
+            throw new HttpRequestException(await response.Content.ReadAsStringAsync(), null, response.StatusCode);
         }
     }
 
@@ -114,7 +121,7 @@ public static class HTTPRestAPI
         if (!Env.TryGetValue("BALANCER_URL", out var balancerUrl))
             throw new Exception("Missing `BALANCER_URL` env variable");
 
-        using HttpClient client = new();
+        using HttpClient client = new() { Timeout = RoomCallTimeout };
 
         client.DefaultRequestHeaders.Add("name", roomName);
         client.DefaultRequestHeaders.Add("relay_endpoint", Program.GetRelayEndpoint());
@@ -127,7 +134,7 @@ public static class HTTPRestAPI
 
         if (!response.IsSuccessStatusCode)
         {
-            throw new Exception(await response.Content.ReadAsStringAsync());
+            throw new HttpRequestException(await response.Content.ReadAsStringAsync(), null, response.StatusCode);
         }
     }
 
@@ -136,7 +143,7 @@ public static class HTTPRestAPI
         if (!Env.TryGetValue("BALANCER_URL", out var balancerUrl))
             throw new Exception("Missing `BALANCER_URL` env variable");
 
-        using HttpClient client = new();
+        using HttpClient client = new() { Timeout = RoomCallTimeout };
 
         client.DefaultRequestHeaders.Add("name", roomName);
         client.DefaultRequestHeaders.Add("relay_endpoint", Program.GetRelayEndpoint());
@@ -153,7 +160,7 @@ public static class HTTPRestAPI
 
         if (!response.IsSuccessStatusCode)
         {
-            throw new Exception(await response.Content.ReadAsStringAsync());
+            throw new HttpRequestException(await response.Content.ReadAsStringAsync(), null, response.StatusCode);
         }
     }
 
@@ -341,6 +348,23 @@ public static class HTTPRestAPI
         return new ApiResponse(JObject.FromObject(ToMigrationJoinInfo(snapshot, snapshot.clientSecret)));
     }
 
+    /// <summary>True when the balancer refused a room because its name is taken. Its other 409s are not about the name.</summary>
+    internal static bool RegistrationConflict(HttpRequestException exception)
+    {
+        if (exception.StatusCode != HttpStatusCode.Conflict) return false;
+        try
+        {
+            // A balancer from before the code sends only the message
+            var body = JObject.Parse(exception.Message);
+            return (string?)body["code"] == "room_already_registered" ||
+                   body["code"] == null && (string?)body["error"] == "PurrBalancer: Room already registered";
+        }
+        catch (JsonException) { return false; }
+    }
+
+    private static ApiResponse AllocationConflict(string code, string message) =>
+        new(new JObject { ["error"] = message, ["code"] = code }, HttpStatusCode.Conflict);
+
     private static async Task<ApiResponse> AllocateWebSockets(HttpRequestBase req)
     {
         if (!HasInternalSecret(req))
@@ -359,6 +383,10 @@ public static class HTTPRestAPI
         try { secret = await Lobby.CreateRoom(region, name); }
         catch (RelayDrainingException exception)
         { return ApiResponse.FromError(exception.Message, HttpStatusCode.ServiceUnavailable); }
+        catch (RoomInUseException exception)
+        { return AllocationConflict("room_in_use", exception.Message); }
+        catch (HttpRequestException exception) when (RegistrationConflict(exception))
+        { return AllocationConflict("room_already_registered", "PurrBalancer: Room already registered"); }
         int? generation = Lobby.TryGetMigrationState(name, out var allocated) ? allocated.generation : null;
 
         webServer ??= new WebSockets(Program.WEBSOCKETS_PORT);

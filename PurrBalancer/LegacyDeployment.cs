@@ -19,11 +19,17 @@ public static partial class HTTPRestAPI
         _activeRelayDeployments.TryGetValue(server.region, out var active) &&
         active.apiEndpoint == server.apiEndpoint && active.deploymentId == server.deploymentId;
 
-    private static ApiResponse ServerRegistrationAccepted(RelayServer server) => new(new JObject
+    private static ApiResponse ServerRegistrationAccepted(RelayServer server, string? registration = null)
     {
-        ["status"] = "ok", ["instanceId"] = server.instanceId, ["deploymentId"] = server.deploymentId,
-        ["acceptingRooms"] = !server.draining
-    });
+        var answer = new JObject
+        {
+            ["status"] = "ok", ["instanceId"] = server.instanceId, ["deploymentId"] = server.deploymentId,
+            ["acceptingRooms"] = !server.draining
+        };
+        if (registration != null)
+            answer["registration"] = registration;
+        return new ApiResponse(answer);
+    }
 
     private static async Task BootstrapLegacyAsync(string predecessor)
     {
@@ -110,7 +116,7 @@ public static partial class HTTPRestAPI
                 return ApiResponse.FromError("Invalid page", HttpStatusCode.BadRequest);
             return new ApiResponse(new JObject
             {
-                ["results"] = new JArray(merged.Values.Skip(page * 50)), ["total"] = merged.Count
+                ["results"] = new JArray(merged.Values.Skip((int)Math.Min(int.MaxValue, (long)page * PAGE_SIZE)).Take(PAGE_SIZE)), ["total"] = merged.Count
             });
         }
 

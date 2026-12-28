@@ -34,6 +34,8 @@ internal sealed class RoomTestHost : IAsyncDisposable
     public bool FailFirstRegistration { get; set; }
     public bool FailAfterRegistrationCommit { get; set; }
     public bool FailFirstUnregistration { get; set; }
+    /// <summary>How many more player counts to lose.</summary>
+    public int FailCounts { get; set; }
 
     private RoomTestHost()
     {
@@ -104,6 +106,11 @@ internal sealed class RoomTestHost : IAsyncDisposable
         {
             var req = new TestHttpRequest(context.Request.Url!.AbsolutePath);
             req.Headers.Add(context.Request.Headers);
+            if (context.Request.HasEntityBody)
+            {
+                req.Method = WatsonWebserver.Core.HttpMethod.POST;
+                await context.Request.InputStream.CopyToAsync(req.Data);
+            }
             var registering = req.Url.RawWithoutQuery == "/registerRoom";
             var fail = registering && Interlocked.Increment(ref _registrationCount) == 1 && FailFirstRegistration;
             if (registering)
@@ -124,9 +131,15 @@ internal sealed class RoomTestHost : IAsyncDisposable
                     throw new IOException("Simulated failed unregister");
             }
 
+            if (req.Url.RawWithoutQuery == "/updateConnectionCount" && FailCounts > 0)
+            {
+                FailCounts--;
+                throw new IOException("Simulated lost player count");
+            }
+
             byte[] data;
             // Paths the balancer forwards to the relay; everything else is a call to the balancer.
-            if (req.Url.RawWithoutQuery is "/getJoinDetails" or "/migration/claim" or "/migration/current" or "/migration/authorize")
+            if (req.Url.RawWithoutQuery is "/getJoinDetails" or "/migration/claim" or "/migration/current" or "/migration/authorize" or "/allocate_ws")
             {
                 var response = await HTTPRestAPI.OnRequest(req);
                 data = response.data;

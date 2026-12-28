@@ -23,9 +23,14 @@ Deploy the updated **PurrBalancer before PurrLay**; both updates are required fo
 the complete fix. For updated relays, `EMPTY_ROOM_TIMEOUT_SECONDS` (default: 300)
 is enforced by PurrLay, which checks every 30 seconds and unregisters the matching
 instance. Failed unregister requests are retried on subsequent cleanup checks.
-PurrBalancer retains independent empty-room cleanup for older relays and removes
-routes when a relay fails its health check. A relay restart at the same endpoint
+PurrBalancer retains independent empty-room cleanup for older relays. It removes a
+relay and its routes when the relay misses a health check and has sent no heartbeat
+for 45 seconds. A relay that was removed by mistake, or whose balancer lost its state,
+registers the rooms it still has again with its next heartbeat. A relay restart at the same endpoint
 also clears routes owned by the previous process.
+
+`GET /list?page=N` on PurrBalancer lists rooms 50 at a time, starting at page 0;
+`total` counts all of them.
 
 Run the room lifecycle regression tests with `dotnet test PurrLay.sln`.
 
@@ -34,7 +39,7 @@ Run the room lifecycle regression tests with `dotnet test PurrLay.sln`.
 Set the same `SECRET` on PurrBalancer and PurrLay. The relay answers room secrets
 (`/getJoinDetails`, `/allocate_ws`, `/migration/*`) only to a caller that sends it, which PurrBalancer
 does. Without `SECRET` both use a well-known development value, so always set it on a public server. On Fly
-PurrLay refuses to start without one.
+neither starts without one.
 
 | Setting | Default | Purpose |
 | --- | --- | --- |
