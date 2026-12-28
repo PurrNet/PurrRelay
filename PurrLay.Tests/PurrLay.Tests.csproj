@@ -17,5 +17,6 @@
     </PackageReference>
     <ProjectReference Include="..\PurrLay\PurrLay.csproj" />
     <ProjectReference Include="..\PurrBalancer\PurrBalancer.csproj" Aliases="balancer" />
+    <ProjectReference Include="..\PurrLay\PurrLay.UdpV2\PurrLay.UdpV2.csproj" Aliases="global,udpv2" />
   </ItemGroup>
 </Project>

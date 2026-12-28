@@ -90,7 +90,7 @@ internal static class RelayDeployment
 
     internal static ApiResponse Handle(HttpRequestBase request, string action)
     {
-        if (!string.Equals(request.RetrieveHeaderValue("internal_key_secret"), Program.SECRET_INTERNAL, StringComparison.Ordinal))
+        if (!HTTPRestAPI.HasInternalSecret(request))
             return ApiResponse.FromError("Invalid internal secret.", HttpStatusCode.Forbidden);
         if (request.Method != (action == "status" ? WatsonWebserver.Core.HttpMethod.GET : WatsonWebserver.Core.HttpMethod.POST))
             return new ApiResponse(HttpStatusCode.MethodNotAllowed);

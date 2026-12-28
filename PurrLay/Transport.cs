@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Text;
 using Newtonsoft.Json;
 
@@ -21,7 +22,6 @@ public static partial class Transport
 
     [ThreadStatic] static PacketWriter? _writerField;
     static PacketWriter _writer => _writerField ??= new PacketWriter();
-    private static int _nextConnId = 1;
 
     public static bool TryGetRoomPlayerCount(ulong roomId, out int count)
     {
@@ -73,6 +73,20 @@ public static partial class Transport
         return removed;
     }
 
+    internal static List<(PlayerInfo Player, bool IsHost)> GetRoomMembers(ulong roomId)
+    {
+        var members = new List<(PlayerInfo, bool)>();
+        lock (_transportLock)
+        {
+            if (!_roomToClients.TryGetValue(roomId, out var list))
+                return members;
+            var hasHost = _roomToHost.TryGetValue(roomId, out var host);
+            foreach (var player in list)
+                members.Add((player, hasHost && host == player));
+        }
+        return members;
+    }
+
     internal static void RemoveEmptyRoomState(ulong roomId)
     {
         lock (_transportLock)
@@ -89,9 +103,93 @@ public static partial class Transport
         lock (_transportLock)
         {
             if (RelayDeployment.Retired) return 0;
-            var connId = Interlocked.Increment(ref _nextConnId) - 1;
+            // Random, not sequential: a pipe client addresses its peer by connId alone, so a guessable id would let
+            // anyone push data into someone else's pipe. 0 means "refused" to the UDP servers.
+            int connId;
+            do connId = RandomNumberGenerator.GetInt32(1, int.MaxValue);
+            while (_connToUDP.ContainsKey(connId));
             _connToUDP[connId] = isUdp;
+            _unauthenticatedSince[connId] = DateTime.UtcNow;
             return connId;
+        }
+    }
+
+    // When each connection opened, until the deadline sweep has seen it authenticated (in a room, waiting for a
+    // host, or a pipe) or has disconnected it.
+    static readonly Dictionary<int, DateTime> _unauthenticatedSince = new();
+
+    /// <summary>Every connection the relay has open (tests: what a test left behind).</summary>
+    internal static HashSet<int> OpenConnectionIds()
+    {
+        lock (_transportLock) return _connToUDP.Keys.ToHashSet();
+    }
+
+    /// <summary>
+    /// Disconnect every connection that opened more than `AUTH_TIMEOUT_SECONDS` (default 60, 0 = never) before
+    /// <paramref name="now"/> and has not authenticated. Returns the ids it disconnected.
+    /// </summary>
+    internal static List<int> KickUnauthenticated(DateTime now)
+    {
+        // 60, not 20: a browser's connection counts from the WebRTC gateway's bridge, before ICE, DTLS and the data
+        // channels (up to the gateway's own 20 s), and signs in only after that; on a lossy link successful setups
+        // were measured at up to ~23 s. Native clients sign in within milliseconds, so 60 costs nothing.
+        var timeout = TimeSpan.FromSeconds(Math.Max(0, PurrBalancer.Env.TryGetIntOrDefault("AUTH_TIMEOUT_SECONDS", 60)));
+        if (timeout == TimeSpan.Zero) return [];
+        List<PlayerInfo>? kick = null;
+        lock (_transportLock)
+        {
+            if (_unauthenticatedSince.Count == 0)
+                return [];
+
+            List<int>? expired = null;
+            foreach (var (connId, since) in _unauthenticatedSince)
+            {
+                if (now - since < timeout) continue;
+                (expired ??= new List<int>()).Add(connId);
+            }
+
+            if (expired == null)
+                return [];
+
+            foreach (var connId in expired)
+            {
+                _unauthenticatedSince.Remove(connId);
+                if (!_connToUDP.TryGetValue(connId, out var isUdp)) continue;
+                var player = new PlayerInfo(connId, isUdp);
+                if (_clientToRoom.ContainsKey(player) || PipeRelay.IsClient(connId)) continue;
+                (kick ??= new List<PlayerInfo>()).Add(player);
+            }
+        }
+        if (kick == null)
+            return [];
+
+        var kickedIds = new List<int>(kick.Count);
+        foreach (var player in kick)
+        {
+            kickedIds.Add(player.connId);
+            if (player.isUdp)
+                HTTPRestAPI.GetUdpServerForConnection(player.connId)?.KickClient(player.connId);
+            else
+                HTTPRestAPI.webServer?.KickClient(player.connId);
+        }
+        Console.WriteLine($"Disconnected {kick.Count} connection(s) that did not authenticate within {timeout.TotalSeconds:0} s");
+        return kickedIds;
+    }
+
+    /// <summary>Runs <see cref="KickUnauthenticated"/> every 5 seconds for the life of the relay.</summary>
+    public static async Task RunAuthDeadlineAsync()
+    {
+        while (true)
+        {
+            try
+            {
+                await Task.Delay(5000);
+                KickUnauthenticated(DateTime.UtcNow);
+            }
+            catch (Exception e)
+            {
+                await Console.Error.WriteLineAsync($"Error in auth deadline task: {e.Message}\n{e.StackTrace}");
+            }
         }
     }
 
@@ -99,6 +197,71 @@ public static partial class Transport
     {
         lock (_transportLock)
             return _roomToHost.ContainsKey(roomId);
+    }
+
+    /// <summary>A player refused a takeover joins the room instead: its host is not disconnected before that has settled.</summary>
+    static readonly TimeSpan TakeoverSettles = TimeSpan.FromSeconds(2);
+
+    /// <summary>
+    /// How long a room's host may send nothing before a player who lost it can take the room over: `HOST_SILENCE_SECONDS`
+    /// (default 15, 0 = however long). A machine that loses its power or its network never closes its WebSocket, so
+    /// without this it counts as connected until TCP gives up, minutes later.
+    /// </summary>
+    static TimeSpan? HostSilence =>
+        PurrBalancer.Env.TryGetIntOrDefault("HOST_SILENCE_SECONDS", 15) is > 0 and var seconds ? TimeSpan.FromSeconds(seconds) : null;
+
+    /// <summary>
+    /// The room's host and how long it has been silent, when it is a WebSocket. Null for the others: LiteNetLib and
+    /// the WebRTC gateway notice a lost peer by themselves.
+    /// </summary>
+    static (PlayerInfo Host, TimeSpan For)? HostSilent(ulong roomId)
+    {
+        lock (_transportLock)
+            return _roomToHost.TryGetValue(roomId, out var host) && !host.isUdp &&
+                   HTTPRestAPI.webServer?.SilentFor(host.connId) is { } silent ? (host, silent) : null;
+    }
+
+    /// <summary>True when the room has a host that has been silent for so long that it counts as lost.</summary>
+    internal static bool IsHostSilent(ulong roomId) => HostSilent(roomId) is { } silent && silent.For >= HostSilence;
+
+    /// <summary>
+    /// Disconnect every host that has been silent for <see cref="HostSilence"/> and that a player asked to take over from
+    /// meanwhile, as if it had left: its players are disconnected too, and the first to ask again gets the room. A quiet
+    /// host nobody misses stays, since one alone in its room, or in a hidden browser tab, may send nothing for minutes.
+    /// Returns the ids of the hosts.
+    /// </summary>
+    internal static List<int> KickSilentHosts()
+    {
+        var kicked = new List<int>();
+        if (HostSilence is not { } limit) return kicked;
+        var now = DateTime.UtcNow;
+        foreach (var (roomId, refusedAt) in Lobby.RefusedTakeovers())
+        {
+            if (now - refusedAt < TakeoverSettles) continue;
+            // Refused before the host was last heard: that host came back
+            if (HostSilent(roomId) is not { } silent || silent.For < limit || refusedAt < now - silent.For) continue;
+            Console.WriteLine($"Disconnected the host of room {roomId}: silent for {silent.For.TotalSeconds:0} s while a player waits to take over");
+            kicked.Add(silent.Host.connId);
+            KickPlayer(silent.Host);
+        }
+        return kicked;
+    }
+
+    /// <summary>Runs <see cref="KickSilentHosts"/> every second for the life of the relay.</summary>
+    public static async Task RunHostSilenceAsync()
+    {
+        while (true)
+        {
+            try
+            {
+                await Task.Delay(1000);
+                KickSilentHosts();
+            }
+            catch (Exception e)
+            {
+                await Console.Error.WriteLineAsync($"Error in host silence task: {e.Message}\n{e.StackTrace}");
+            }
+        }
     }
 
     public static void ReleaseRoomHostForMigration(ulong roomId)
@@ -358,6 +521,7 @@ public static partial class Transport
         lock (_transportLock)
         {
             _connToUDP.Remove(conn.connId);
+            _unauthenticatedSince.Remove(conn.connId);
             _natCapable.Remove(conn.connId);
         }
         HTTPRestAPI.RemoveUdpVersionTracking(conn.connId);
@@ -402,7 +566,8 @@ public static partial class Transport
                     clientsList = remainingClients;
                 }
 
-                if (clientsList is { Count: > 0 })
+                // A client on a direct link leaves the relay before the relay notices the lost host.
+                if (clientsList is { Count: > 0 } || Lobby.IsTakeoverWaiting(roomId))
                     Lobby.UpdateRoomPlayerCount(roomId, 0);
                 else
                     Lobby.RemoveRoom(roomId);
@@ -672,12 +837,45 @@ public static partial class Transport
         // (the host parses the segment after the last '_').
         //
         // The random middle segment is a security boundary, not decoration: this token
-        // also serves as the P2P connection-accept key on the host. roomId and connId are
-        // sequential counters, so a "roomId_connId" token would be trivially guessable and
+        // also serves as the P2P connection-accept key on the host. roomId is a
+        // sequential counter, so a "roomId_connId" token would be far easier to guess and
         // would let an attacker pair with / connect to the host in place of the real peer.
         var token = $"{roomId}_{Guid.NewGuid():N}_{client.connId}";
+        IssueNatToken(token, host.connId, client.connId);
         SendNatIntroduce(host, token);
         SendNatIntroduce(client, token);
+    }
+
+    // NAT tokens the relay handed out, with the two connections that may use them. The UDP server introduces only
+    // these (UdpServerCallbacks.NatIntroductionPeers). Clients ask within seconds; a minute covers retries.
+    static readonly Dictionary<string, (int host, int client, DateTime expiresAt)> _natTokens = new();
+    static readonly TimeSpan NatTokenLifetime = TimeSpan.FromSeconds(60);
+
+    static void IssueNatToken(string token, int host, int client)
+    {
+        var now = DateTime.UtcNow;
+        lock (_natTokens)
+        {
+            if (_natTokens.Count >= 256)
+            {
+                foreach (var expired in _natTokens.Where(entry => entry.Value.expiresAt <= now).Select(entry => entry.Key).ToList())
+                    _natTokens.Remove(expired);
+            }
+            _natTokens[token] = (host, client, now + NatTokenLifetime);
+        }
+    }
+
+    internal static (int first, int second)? NatIntroductionPeers(string token)
+    {
+        lock (_natTokens)
+        {
+            if (!_natTokens.TryGetValue(token, out var issued))
+                return null;
+            if (issued.expiresAt > DateTime.UtcNow)
+                return (issued.host, issued.client);
+            _natTokens.Remove(token);
+            return null;
+        }
     }
 
     static void SendNatIntroduce(PlayerInfo player, string token)

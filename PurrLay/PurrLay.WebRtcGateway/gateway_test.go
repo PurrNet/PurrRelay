@@ -339,3 +339,73 @@ func TestOfferFailureReleasesCapacity(t *testing.T) {
 	}
 	g.release(nil)
 }
+
+// As a browser leaves: the message, then its channel closed, then the connection.
+func TestPionMessageRightBeforeCloseArrives(t *testing.T) {
+	h := newHarness(t)
+	if err := h.channels[2].Send([]byte{0x19}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.channels[2].Close(); err != nil {
+		t.Fatal(err)
+	}
+	f := readBridgeTest(t, h)
+	if f.kind != frameData || !bytes.Equal(f.payload, []byte{0x19}) {
+		t.Fatalf("the last message is gone: got %+v", f)
+	}
+	if _, err := readFrame(h.bridge); err != io.EOF {
+		t.Fatalf("expected a clean end of the bridge, got %v", err)
+	}
+}
+
+// However late the writer gets to it, what was queued reaches the relay before the bridge ends.
+func TestSessionCloseSendsWhatIsQueued(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	bridge, err := net.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	relay, err := listener.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relay.Close()
+	pc, err := webrtc.NewPeerConnection(webrtc.Configuration{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := newSession(pc, bridge, nil)
+	const sent = 200
+	for i := range sent {
+		if !s.toBridge.push(frame{kind: frameData, delivery: 2, payload: []byte{byte(i)}}) {
+			t.Fatal("push failed")
+		}
+	}
+	s.started.Store(true)
+	s.close()
+	if s.toBridge.push(frame{kind: frameData, delivery: 2, payload: []byte{99}}) {
+		t.Fatal("a closed session took another frame")
+	}
+	go s.readBridge()
+	go s.writeBridge()
+	_ = relay.SetReadDeadline(time.Now().Add(5 * time.Second))
+	for i := range sent {
+		f, err := readFrame(relay)
+		if err != nil || f.payload[0] != byte(i) {
+			t.Fatalf("frame %d: got %+v, %v", i, f, err)
+		}
+	}
+	if _, err := readFrame(relay); err != io.EOF {
+		t.Fatalf("expected EOF, got %v", err)
+	}
+	_ = relay.Close()
+	select {
+	case <-s.cleaned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the session was not cleaned up")
+	}
+}

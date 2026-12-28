@@ -123,7 +123,11 @@ public sealed class WebRtcServer : IUdpServer, IDisposable, IAsyncDisposable
             if (Interlocked.Exchange(ref _closed, 1) != 0)
                 return;
             _outgoing.Writer.TryComplete();
-            _stop.Cancel();
+            // The owner's Dispose cancels _stopping (linked) before it stops each peer, so the peer's own loop can
+            // finish and dispose _stop between the exchange above and this line. Throwing here would end the gateway
+            // supervisor, and with it browser WebRTC until the relay restarts.
+            try { _stop.Cancel(); }
+            catch (ObjectDisposedException) { }
             client.Dispose();
         }
 

@@ -215,11 +215,21 @@ public sealed class DeploymentIntegrationTests
         }
     }
 
+    static readonly ConcurrentDictionary<int, bool> UsedPorts = new();
+
+    /// <summary>A port free for TCP and for UDP, on every address, that no earlier call returned.</summary>
     static int Port()
     {
-        using var listener = new TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
-        return ((IPEndPoint)listener.LocalEndpoint).Port;
+        while (true)
+        {
+            using var listener = new TcpListener(IPAddress.Any, 0);
+            listener.Start();
+            var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            using var udp = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            try { udp.Bind(new IPEndPoint(IPAddress.Any, port)); }
+            catch (SocketException) { continue; }
+            if (UsedPorts.TryAdd(port, true)) return port;
+        }
     }
 
     sealed class Child : IAsyncDisposable
@@ -243,7 +253,7 @@ public sealed class DeploymentIntegrationTests
             var buildDirectory = new DirectoryInfo(AppContext.BaseDirectory);
             var configuration = buildDirectory.Parent!.Name;
             var repository = buildDirectory.Parent.Parent!.Parent!.Parent!.FullName;
-            var binary = Path.Combine(repository, project, "bin", configuration, "net8.0", project + ".dll");
+            var binary = Path.Combine(repository, project, "bin", configuration, buildDirectory.Name, project + ".dll");
             Assert.True(File.Exists(binary), $"Missing application build: {binary}");
             var start = new ProcessStartInfo("dotnet")
             {

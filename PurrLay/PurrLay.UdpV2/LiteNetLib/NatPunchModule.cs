@@ -136,6 +136,12 @@ namespace LiteNetLib
         /// </summary>
         public bool UnsyncedEvents = false;
 
+        /// <summary>
+        /// PurrLay: a mediator only introduces. It ignores introduction responses and punches, so a spoofed
+        /// response can never make it send packets to an address someone else picked (an open UDP reflector).
+        /// </summary>
+        public bool MediatorOnly = false;
+
         internal NatPunchModule(LiteNetManager socket)
         {
             _socket = socket;
@@ -294,6 +300,8 @@ namespace LiteNetLib
         //We got introduce and must punch
         private void OnNatIntroductionResponse(NatIntroduceResponsePacket req)
         {
+            if (MediatorOnly)
+                return;
             NetDebug.Write(NetLogLevel.Trace, "[NAT] introduction received");
 
             // send internal punch
@@ -315,6 +323,8 @@ namespace LiteNetLib
         //We got punch and can connect
         private void OnNatPunch(NatPunchPacket req, IPEndPoint senderEndPoint)
         {
+            if (MediatorOnly)
+                return;
             //Read info
             NetDebug.Write(NetLogLevel.Trace, $"[NAT] punch received from {senderEndPoint} - additional info: {req.Token}");
 

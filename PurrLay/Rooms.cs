@@ -20,6 +20,8 @@ public class Room
     internal string? migrationAuthorizationToken;
     internal string? migrationAuthorizedPlayerId;
     internal DateTime migrationAuthorizationExpires;
+    /// <summary>When a client last asked to take over and was refused, because the host still counted as connected.</summary>
+    internal DateTime? takeoverRefusedAt;
     internal string instanceId = Guid.NewGuid().ToString("N");
     internal string? previousInstanceId;
     internal bool registered;
@@ -65,6 +67,7 @@ public sealed class MigrationClaimRejectedException(string code, string message,
 public static class Lobby
 {
     internal static readonly TimeSpan MigrationAuthorizationLifetime = TimeSpan.FromSeconds(60);
+    static readonly TimeSpan TakeoverPatience = TimeSpan.FromSeconds(20);
 
     static readonly Dictionary<string, Room> _room = new();
     static readonly Dictionary<ulong, string> _roomIdToName = new();
@@ -199,11 +202,15 @@ public static class Lobby
                     room.migrationGeneration);
 
             // The client secret is handed to anyone who joins, so on its own it only claims a room whose host is
-            // gone. Taking over from a connected host needs the host secret or an authorization from the host.
-            if (!byHost && !byAuthorization && Transport.HasRoomHost(room.roomId))
+            // gone, or has been silent for too long. Taking over from a connected host needs the host secret or an
+            // authorization from the host.
+            if (!byHost && !byAuthorization && Transport.HasRoomHost(room.roomId) && !Transport.IsHostSilent(room.roomId))
+            {
+                room.takeoverRefusedAt = now;
                 throw new MigrationClaimRejectedException("host_connected",
                     "The host of this room is still connected. A handoff needs an authorization from the host (/migration/authorize).",
                     room.migrationGeneration);
+            }
 
             if (expectedGeneration.HasValue && room.migrationGeneration != expectedGeneration.Value)
                 throw new MigrationClaimRejectedException("generation_mismatch",
@@ -220,6 +227,7 @@ public static class Lobby
             room.migrationClaimedAt = now;
             room.migrationAuthorizationToken = null;
             room.migrationAuthorizedPlayerId = null;
+            room.takeoverRefusedAt = null;
 
             roomId = room.roomId;
             snapshot = new MigrationRoomSnapshot(room);
@@ -231,6 +239,28 @@ public static class Lobby
         }
 
         return snapshot;
+    }
+
+    /// <summary>
+    /// True while a player keeps asking to take this room over: its host is lost to them, but not yet to the relay.
+    /// They ask every few seconds.
+    /// </summary>
+    internal static bool IsTakeoverWaiting(ulong roomId)
+    {
+        lock (_roomLock)
+            return _roomIdToName.TryGetValue(roomId, out var name) && _room.TryGetValue(name, out var room) &&
+                   room.takeoverRefusedAt is { } refusedAt && DateTime.UtcNow - refusedAt < TakeoverPatience;
+    }
+
+    /// <summary>The rooms a player was refused, because their host still counted as connected, and when.</summary>
+    internal static List<(ulong RoomId, DateTime RefusedAt)> RefusedTakeovers()
+    {
+        var refused = new List<(ulong, DateTime)>();
+        lock (_roomLock)
+            foreach (var room in _room.Values)
+                if (room.takeoverRefusedAt is { } refusedAt)
+                    refused.Add((room.roomId, refusedAt));
+        return refused;
     }
 
     /// <summary>

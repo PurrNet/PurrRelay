@@ -76,3 +76,25 @@ func TestConfigRequiresPrivateAuthenticatedBridge(t *testing.T) {
 		}
 	}
 }
+
+func TestReliableBurstOfSmallFramesFitsAndTheByteCapStillCloses(t *testing.T) {
+	q := newFrameQueue()
+	// A browser host's burst of small reliable messages: closed the session at 128 frames before.
+	for i := range 1000 {
+		if !q.push(frame{delivery: 2, payload: make([]byte, 100)}) {
+			t.Fatalf("reliable frame %d of a 1000-frame burst overflowed", i)
+		}
+	}
+	// The byte cap still bounds memory: reliable data past 1 MB closes the session.
+	q = newFrameQueue()
+	pushed := 0
+	for q.push(frame{delivery: 2, payload: make([]byte, 60*1024)}) {
+		pushed++
+		if pushed > 100 {
+			t.Fatal("the byte cap no longer closes on reliable overflow")
+		}
+	}
+	if pushed*60*1024 > maxQueuedBytes {
+		t.Fatalf("%d bytes queued past the %d-byte cap", pushed*60*1024, maxQueuedBytes)
+	}
+}

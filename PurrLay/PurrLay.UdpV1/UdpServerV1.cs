@@ -34,7 +34,9 @@ public class UdpServerV1 : IUdpServer, INetLogger
         _serverListener.NetworkReceiveEvent += OnServerData;
 
         bool started;
-        if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("FLY_APP_NAME")) ||
+        if (string.Equals(Environment.GetEnvironmentVariable("RELAY_LISTEN_LOOPBACK"), "true", StringComparison.OrdinalIgnoreCase))
+            started = _server.Start(IPAddress.Loopback, IPAddress.IPv6Loopback, port);
+        else if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("FLY_APP_NAME")) ||
             !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("FLY_PROCESS_GROUP")))
         {
             var addresses = Dns.GetHostAddresses("fly-global-services");

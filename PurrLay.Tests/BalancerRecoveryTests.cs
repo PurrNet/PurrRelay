@@ -144,7 +144,7 @@ public sealed class BalancerRecoveryTests
             _ownsState = statePath == null;
             var build = new DirectoryInfo(AppContext.BaseDirectory);
             var binary = Path.Combine(build.Parent!.Parent!.Parent!.Parent!.FullName,
-                "PurrBalancer", "bin", build.Parent.Name, "net8.0", "PurrBalancer.dll");
+                "PurrBalancer", "bin", build.Parent.Name, build.Name, "PurrBalancer.dll");
             Assert.True(File.Exists(binary), $"Missing application build: {binary}");
             var start = new ProcessStartInfo("dotnet")
             {

@@ -20,4 +20,11 @@ public class UdpServerCallbacks
     /// Called when data is received from a client.
     /// </summary>
     public required Action<PlayerInfo, ArraySegment<byte>> OnDataReceived { get; init; }
+
+    /// <summary>
+    /// The two connections the relay told to punch with this NAT token, or null for a token it never issued (or
+    /// one that expired). The UDP server introduces only requests that carry an issued token and come from one of
+    /// those two connections. Unset = no introductions at all.
+    /// </summary>
+    public Func<string, (int first, int second)?>? NatIntroductionPeers { get; init; }
 }

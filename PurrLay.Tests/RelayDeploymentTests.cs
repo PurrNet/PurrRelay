@@ -130,7 +130,7 @@ public sealed class RelayDeploymentTests
         Assert.Equal(1, (int)RelayDeployment.Status()["roomCount"]!);
         Assert.Equal(0, (int)RelayDeployment.Status()["transportConnections"]!);
         Assert.Equal(HttpStatusCode.Conflict, (await Admin("retire")).status);
-        Assert.Equal(HttpStatusCode.OK, (await HTTPRestAPI.OnRequest(new TestHttpRequest("/getJoinDetails", ("name", host.Name)))).status);
+        Assert.Equal(HttpStatusCode.OK, (await HTTPRestAPI.OnRequest(new TestHttpRequest("/getJoinDetails", ("name", host.Name), ("internal_key_secret", "PURRNET")))).status);
 
         var owner = host.Authenticate(secret);
         var client = host.Authenticate(host.CurrentRoom().clientSecret!);

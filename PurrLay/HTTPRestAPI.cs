@@ -1,5 +1,7 @@
 using System.Globalization;
 using System.Net;
+using System.Security.Cryptography;
+using System.Text;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using PurrBalancer;
@@ -35,7 +37,8 @@ public static class HTTPRestAPI
             return connId;
         },
         OnClientLeft = Transport.OnClientLeft,
-        OnDataReceived = Transport.OnServerReceivedData
+        OnDataReceived = Transport.OnServerReceivedData,
+        NatIntroductionPeers = Transport.NatIntroductionPeers
     };
 
     /// <summary>
@@ -184,6 +187,22 @@ public static class HTTPRestAPI
         public string? claimedAt;
     }
 
+    /// <summary>
+    /// True when the request carries the balancer's shared secret. Room secrets are answered to the balancer only:
+    /// this endpoint is public (`/servers` lists it). Compared as SHA-256 digests in constant time.
+    /// </summary>
+    internal static bool HasInternalSecret(HttpRequestBase req)
+    {
+        var presented = req.RetrieveHeaderValue("internal_key_secret");
+        if (string.IsNullOrEmpty(presented))
+            return false;
+        return CryptographicOperations.FixedTimeEquals(
+            SHA256.HashData(Encoding.UTF8.GetBytes(presented)),
+            SHA256.HashData(Encoding.UTF8.GetBytes(Program.SECRET_INTERNAL)));
+    }
+
+    static ApiResponse Unauthorized() => ApiResponse.FromError("Unauthorized", HttpStatusCode.Unauthorized);
+
     public static async Task<ApiResponse> OnRequest(HttpRequestBase req)
     {
         if (req.Url == null)
@@ -221,8 +240,10 @@ public static class HTTPRestAPI
 
     private static ApiResponse ClaimMigration(HttpRequestBase req)
     {
+        if (!HasInternalSecret(req))
+            return Unauthorized();
+
         var name = req.RetrieveHeaderValue("name");
-        var internalSec = req.RetrieveHeaderValue("internal_key_secret");
         var claimSecret = req.RetrieveHeaderValue("migration_secret") ??
                           req.RetrieveHeaderValue("client_secret") ??
                           req.RetrieveHeaderValue("host_secret") ??
@@ -233,12 +254,6 @@ public static class HTTPRestAPI
 
         if (string.IsNullOrWhiteSpace(name))
             throw new Exception("Missing name");
-
-        if (string.IsNullOrWhiteSpace(internalSec))
-            throw new Exception("Bad internal secret, -1");
-
-        if (!string.Equals(internalSec, Program.SECRET_INTERNAL))
-            throw new Exception($"Bad internal secret, {internalSec.Length}");
 
         if (string.IsNullOrWhiteSpace(claimSecret))
             throw new Exception("Missing migration secret");
@@ -275,20 +290,16 @@ public static class HTTPRestAPI
 
     private static ApiResponse AuthorizeMigration(HttpRequestBase req)
     {
+        if (!HasInternalSecret(req))
+            return Unauthorized();
+
         var name = req.RetrieveHeaderValue("name");
-        var internalSec = req.RetrieveHeaderValue("internal_key_secret");
         var hostSecret = req.RetrieveHeaderValue("host_secret");
         var promotedPlayerId = req.RetrieveHeaderValue("promoted_player_id") ??
                                req.RetrieveHeaderValue("promoted_player");
 
         if (string.IsNullOrWhiteSpace(name))
             throw new Exception("Missing name");
-
-        if (string.IsNullOrWhiteSpace(internalSec))
-            throw new Exception("Bad internal secret, -1");
-
-        if (!string.Equals(internalSec, Program.SECRET_INTERNAL))
-            throw new Exception($"Bad internal secret, {internalSec.Length}");
 
         if (string.IsNullOrWhiteSpace(hostSecret))
             throw new Exception("Missing host secret");
@@ -313,6 +324,9 @@ public static class HTTPRestAPI
 
     private static ApiResponse GetMigrationCurrent(HttpRequestBase req)
     {
+        if (!HasInternalSecret(req))
+            return Unauthorized();
+
         var name = req.RetrieveHeaderValue("name");
 
         if (string.IsNullOrWhiteSpace(name))
@@ -329,21 +343,17 @@ public static class HTTPRestAPI
 
     private static async Task<ApiResponse> AllocateWebSockets(HttpRequestBase req)
     {
+        if (!HasInternalSecret(req))
+            return Unauthorized();
+
         var name = req.RetrieveHeaderValue("name");
         var region = req.RetrieveHeaderValue("region");
-        var internalSec = req.RetrieveHeaderValue("internal_key_secret");
 
         if (string.IsNullOrWhiteSpace(name))
             throw new Exception("Missing name");
 
         if (string.IsNullOrWhiteSpace(region))
             throw new Exception("Missing region");
-
-        if (string.IsNullOrWhiteSpace(internalSec))
-            throw new Exception("Bad internal secret, -1");
-
-        if (!string.Equals(internalSec, Program.SECRET_INTERNAL))
-            throw new Exception($"Bad internal secret, {internalSec.Length}");
 
         string secret;
         try { secret = await Lobby.CreateRoom(region, name); }
@@ -371,6 +381,9 @@ public static class HTTPRestAPI
 
     private static ApiResponse GetJoinDetails(HttpRequestBase req)
     {
+        if (!HasInternalSecret(req))
+            return Unauthorized();
+
         var name = req.RetrieveHeaderValue("name");
 
         if (string.IsNullOrWhiteSpace(name))

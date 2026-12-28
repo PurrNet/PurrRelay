@@ -15,7 +15,7 @@ internal static class Program
     public static string SECRET_INTERNAL { get; private set; } = "PURRNET";
     internal static readonly string ProcessInstanceId = Guid.NewGuid().ToString("N");
 
-    private static async Task HandleRouting(HttpContextBase context)
+    internal static async Task HandleRouting(HttpContextBase context)
     {
         await Console.Out.WriteLineAsync($"Received request: {context.Request.Method} {context.Request.Url.Full}");
 
@@ -26,6 +26,11 @@ internal static class Program
         try
         {
             var response = await HTTPRestAPI.OnRequest(req);
+            if (req.Url.RawWithoutQuery == "/ping" && resp is HttpResponse ping)
+            {
+                RelayHttpServer.AnswerPing(ping, response);
+                return;
+            }
             context.Response.ContentLength = response.data.Length;
             context.Response.ContentType = response.contentType;
             context.Response.StatusCode = (int)response.status;
@@ -40,11 +45,28 @@ internal static class Program
     private static async Task HandleError(HttpContextBase context, Exception ex)
     {
         await Console.Error.WriteLineAsync($"Error handling request: {ex.Message}\n{ex.StackTrace}");
-        string message = $"{ex.Message}\n{ex.StackTrace}";
+        string message = PublicErrorMessage(ex);
         context.Response.StatusCode = (int)HttpStatusCode.InternalServerError;
         context.Response.ContentType = "text/plain";
         context.Response.ContentLength = message.Length;
         await context.Response.Send(message);
+    }
+
+    /// <summary>What an HTTP caller is told about a failed request: the message, never the stack trace (logged).</summary>
+    internal static string PublicErrorMessage(Exception ex) => ex.Message;
+
+    const string LocalDevelopmentSecret = "PURRNET";
+
+    /// <summary>
+    /// The internal secret to use, given the `SECRET` env value and whether this runs on Fly. Locally a missing
+    /// secret means the well-known development one; on Fly that would let anyone call the balancer-only endpoints,
+    /// so the relay refuses to start.
+    /// </summary>
+    internal static string ResolveInternalSecret(string? secret, bool onFly)
+    {
+        if (onFly && (string.IsNullOrEmpty(secret) || secret == LocalDevelopmentSecret))
+            throw new InvalidOperationException("SECRET must be set to the balancer's shared secret on Fly");
+        return string.IsNullOrEmpty(secret) ? LocalDevelopmentSecret : secret;
     }
 
     [UsedImplicitly]
@@ -157,6 +179,16 @@ internal static class Program
         }
     }
 
+    internal static WebserverSettings HttpSettings(string host, int port)
+    {
+        var settings = new WebserverSettings(host, port);
+        settings.Headers.DefaultHeaders["Access-Control-Allow-Origin"] = "*";
+        settings.Headers.DefaultHeaders["Access-Control-Allow-Methods"] = "*";
+        settings.Headers.DefaultHeaders["Access-Control-Allow-Headers"] = "*";
+        settings.Headers.DefaultHeaders["Access-Control-Allow-Credentials"] = "true";
+        return settings;
+    }
+
     static void Main(string[] args)
     {
         string? certPath = null;
@@ -177,8 +209,9 @@ internal static class Program
 
         try
         {
-            if (Env.TryGetValue("SECRET", out var secret) && secret != null)
-                SECRET_INTERNAL = secret;
+            Env.TryGetValue("SECRET", out var secret);
+            SECRET_INTERNAL = ResolveInternalSecret(secret,
+                !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("FLY_APP_NAME")));
 
             RelayMetrics.Start();
             RelayDeployment.Initialize(Env.TryGetValueOrDefault("RELAY_DEPLOYMENT_ID", ""),
@@ -194,11 +227,7 @@ internal static class Program
 
             Console.WriteLine($"Listening on http://{host}:{port}/");
 
-            var settings = new WebserverSettings(host, port);
-            settings.Headers.DefaultHeaders["Access-Control-Allow-Origin"] = "*";
-            settings.Headers.DefaultHeaders["Access-Control-Allow-Methods"] = "*";
-            settings.Headers.DefaultHeaders["Access-Control-Allow-Headers"] = "*";
-            settings.Headers.DefaultHeaders["Access-Control-Allow-Credentials"] = "true";
+            var settings = HttpSettings(host, port);
 
             if (certPath != null && keyPath != null)
             {
@@ -209,13 +238,17 @@ internal static class Program
                 };
             }
 
-            new Webserver(settings, HandleRouting).Start();
+            // Bind before the first registration.
+            var serving = RelayHttpServer.Start(() => new Webserver(settings, HandleRouting),
+                settings.Ssl.Enable || host is not ("+" or "*" or "127.0.0.1") ? null : port);
             RegisterRelayToBalancer();
             
             // Start empty room cleanup task
             _ = Lobby.StartEmptyRoomCleanupTask();
+            _ = Transport.RunAuthDeadlineAsync();
+            _ = Transport.RunHostSilenceAsync();
             
-            Thread.Sleep(Timeout.Infinite);
+            serving.GetAwaiter().GetResult();
         }
         catch (Exception e)
         {

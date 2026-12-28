@@ -4,7 +4,7 @@ using LiteNetLib;
 
 namespace PurrLay;
 
-public class UdpServerV2 : IUdpServer, INetLogger
+public class UdpServerV2 : IUdpServer, INetLogger, IDisposable
 {
     private readonly NetManager _server;
     private readonly EventBasedNetListener _serverListener;
@@ -22,7 +22,10 @@ public class UdpServerV2 : IUdpServer, INetLogger
     /// <summary>How long a half-paired NAT introduce request lingers before being purged.</summary>
     private static readonly TimeSpan NatRequestTimeout = TimeSpan.FromSeconds(20);
 
-    private readonly record struct PendingNatPeer(IPEndPoint Internal, IPEndPoint External, DateTime ReceivedAt);
+    private readonly record struct PendingNatPeer(IPEndPoint Internal, IPEndPoint External, DateTime ReceivedAt, int ConnId);
+
+    private static int EnvInt(string name, int fallback) =>
+        int.TryParse(Environment.GetEnvironmentVariable(name), out var value) ? value : fallback;
 
     public UdpServerV2(int port, UdpServerCallbacks callbacks)
     {
@@ -35,16 +38,25 @@ public class UdpServerV2 : IUdpServer, INetLogger
             UnconnectedMessagesEnabled = true,
             PingInterval = 900,
             UnsyncedEvents = true,
+            // Received packets go back to LiteNetLib's pools after OnServerData returns, instead of leaving 1.5-2 KB
+            // of garbage per forwarded message. Safe: nothing keeps the received segment past the callback
+            // (Transport forwards synchronously; every SendOne copies).
+            AutoRecycle = true,
             DisconnectTimeout = 20000,
             // Rebuild lost reliable packets for clients that offer repairs when connecting. Older
             // clients do not offer them and keep the stock wire format.
             ReliableRepairs = true,
             // Act as a NAT introduction mediator for peers that opt in.
-            NatPunchEnabled = true
+            NatPunchEnabled = true,
+            // Forwarded packets wait in LiteNetLib's queues until its logic thread flushes them, every UpdateTime
+            // ms: up to that much latency per relay hop. LiteNetLib's default is 15. On a small shared vCPU, set
+            // RELAY_UDP_UPDATE_MS=5 to spend less idle CPU.
+            UpdateTime = Math.Clamp(EnvInt("RELAY_UDP_UPDATE_MS", 1), 1, 100)
         };
 
         _natListener.NatIntroductionRequest += OnNatIntroductionRequest;
         _server.NatPunchModule.UnsyncedEvents = true;
+        _server.NatPunchModule.MediatorOnly = true;
         _server.NatPunchModule.Init(_natListener);
 
         _serverListener.ConnectionRequestEvent += OnServerConnectionRequest;
@@ -53,7 +65,9 @@ public class UdpServerV2 : IUdpServer, INetLogger
         _serverListener.NetworkReceiveEvent += OnServerData;
 
         bool started;
-        if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("FLY_APP_NAME")) ||
+        if (string.Equals(Environment.GetEnvironmentVariable("RELAY_LISTEN_LOOPBACK"), "true", StringComparison.OrdinalIgnoreCase))
+            started = _server.Start(IPAddress.Loopback, IPAddress.IPv6Loopback, port);
+        else if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("FLY_APP_NAME")) ||
             !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("FLY_PROCESS_GROUP")))
         {
             var addresses = Dns.GetHostAddresses("fly-global-services");
@@ -131,13 +145,21 @@ public class UdpServerV2 : IUdpServer, INetLogger
     /// Mediator side of NAT hole-punching. Two peers that were told to punch (via
     /// SERVER_NAT_INTRODUCE) each send an introduce request carrying the same token.
     /// We pair them up and introduce them to each other so they can connect directly.
+    ///
+    /// Only for tokens the relay issued, and only for requests that come from one of the two connections it gave
+    /// the token to: the request is unauthenticated UDP, so anything else would let anyone make the relay send
+    /// introductions to any pair of addresses, and grow the pending table with made-up tokens.
     /// </summary>
     private void OnNatIntroductionRequest(IPEndPoint localEndPoint, IPEndPoint remoteEndPoint, string token)
     {
         try
         {
+            var sender = IssuedPeerFor(token, remoteEndPoint);
+            if (sender == 0)
+                return;
+
             PendingNatPeer? partner = null;
-            var incoming = new PendingNatPeer(localEndPoint, remoteEndPoint, DateTime.UtcNow);
+            var incoming = new PendingNatPeer(localEndPoint, remoteEndPoint, DateTime.UtcNow, sender);
 
             lock (_natLock)
             {
@@ -156,7 +178,7 @@ public class UdpServerV2 : IUdpServer, INetLogger
                 if (_pendingNat.TryGetValue(token, out var existing))
                 {
                     // Same peer re-sending while waiting — just refresh, don't self-pair.
-                    if (existing.External.Equals(remoteEndPoint))
+                    if (existing.ConnId == sender || existing.External.Equals(remoteEndPoint))
                     {
                         _pendingNat[token] = incoming;
                     }
@@ -186,6 +208,27 @@ public class UdpServerV2 : IUdpServer, INetLogger
             Console.Error.WriteLine($"Error handling NAT introduce request (V2): {e.Message}\n{e.StackTrace}");
         }
     }
+
+    /// <summary>The issued connection a NAT request came from, or 0 when the token or the sender is not one the relay chose.</summary>
+    private int IssuedPeerFor(string token, IPEndPoint remoteEndPoint)
+    {
+        if (_callbacks.NatIntroductionPeers?.Invoke(token) is not { } peers)
+            return 0;
+        lock (_udpConnLock)
+        {
+            foreach (var connId in new[] { peers.first, peers.second })
+            {
+                // A NetPeer is its remote endpoint: the punch request comes from the same socket as the connection.
+                if (_globalConnToLocal.TryGetValue(connId, out var peer) &&
+                    peer.Address.Equals(remoteEndPoint.Address) && peer.Port == remoteEndPoint.Port)
+                    return connId;
+            }
+        }
+        return 0;
+    }
+
+    /// <summary>Stop the socket (tests; the relay keeps its server for the life of the process).</summary>
+    public void Dispose() => _server.Stop();
 
     public void WriteNet(NetLogLevel level, string str, params object[] args)
     {

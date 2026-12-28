@@ -134,4 +134,49 @@ public sealed class HostMigrationRelayTests
         Assert.Equal(0, (int?)body["generation"]);
         Assert.Equal(0, host.CurrentRoom().migrationGeneration);
     }
+
+    [Fact]
+    public async Task APlayerWaitingToTakeOverKeepsTheRoomWhenTheRelayLosesTheHost()
+    {
+        await using var host = await RoomTestHost.StartAsync();
+        var hostSecret = await Lobby.CreateRoom(host.Region, host.Name);
+        var room = host.CurrentRoom();
+        var hostPlayer = host.Authenticate(hostSecret);
+        var client = host.Authenticate(room.clientSecret!);
+        await host.WaitForCountAsync(2);
+
+        // A direct link to a crashed host breaks at once, while the relay counts that host as connected for up to
+        // half a minute more: the client has left its relay link and is refused until then.
+        Transport.OnClientLeft(client);
+        Assert.Equal("host_connected", Assert.Throws<MigrationClaimRejectedException>(() =>
+            Lobby.ClaimMigration(host.Name, room.clientSecret!, "survivor", 0)).Code);
+        Transport.OnClientLeft(hostPlayer);
+
+        var claim = await host.SendAsync(Migration(host, "/migration/claim",
+            ("migration_secret", room.clientSecret), ("promoted_player_id", "survivor"), ("expected_generation", "0")));
+        Assert.Equal(1, (int?)claim["generation"]);
+        host.Authenticate((string)claim["secret"]!);
+        host.Authenticate((string)(await host.JoinAsync())["secret"]!);
+        await host.WaitForCountAsync(2);
+    }
+
+    [Fact]
+    public async Task ARoomNobodyWaitsForAnyMoreEndsWithItsHost()
+    {
+        await using var host = await RoomTestHost.StartAsync();
+        var hostSecret = await Lobby.CreateRoom(host.Region, host.Name);
+        var room = host.CurrentRoom();
+        var hostPlayer = host.Authenticate(hostSecret);
+        var client = host.Authenticate(room.clientSecret!);
+        await host.WaitForCountAsync(2);
+
+        Transport.OnClientLeft(client);
+        Assert.Throws<MigrationClaimRejectedException>(() =>
+            Lobby.ClaimMigration(host.Name, room.clientSecret!, "gone since", 0));
+        lock (RoomTestHost.ReadState<object>(typeof(Lobby), "_roomLock"))
+            room.takeoverRefusedAt = DateTime.UtcNow.AddMinutes(-1);
+        Transport.OnClientLeft(hostPlayer);
+
+        Assert.False(Lobby.TryGetRoom(host.Name, out _));
+    }
 }

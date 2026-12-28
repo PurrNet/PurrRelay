@@ -29,6 +29,26 @@ also clears routes owned by the previous process.
 
 Run the room lifecycle regression tests with `dotnet test PurrLay.sln`.
 
+## Settings
+
+Set the same `SECRET` on PurrBalancer and PurrLay. The relay answers room secrets
+(`/getJoinDetails`, `/allocate_ws`, `/migration/*`) only to a caller that sends it, which PurrBalancer
+does. Without `SECRET` both use a well-known development value, so always set it on a public server. On Fly
+PurrLay refuses to start without one.
+
+| Setting | Default | Purpose |
+| --- | --- | --- |
+| `SECRET` | `PURRNET` | Shared by PurrBalancer and PurrLay. |
+| `AUTH_TIMEOUT_SECONDS` | `60` | Disconnect a connection that has not joined a room by then. `0` turns it off. |
+| `HOST_SILENCE_SECONDS` | `15` | How long a WebSocket host may send nothing before a player who lost it can take over the room. `0` turns it off. |
+| `RELAY_UDP_UPDATE_MS` | `1` | How often queued UDP packets are sent, 1 to 100. Higher adds latency; use `5` on a small shared CPU. |
+| `WS_HANDSHAKE_TIMEOUT_MS` | `10000` | How long a WebSocket handshake may take. |
+| `RELAY_WS_SEND_QUEUE_BYTES` | `4194304` | Unsent data a WebSocket client may build up before it is disconnected. |
+| `RELAY_WS_FLUSH_MS` | `0` | Linux only: wait this long to send WebSocket messages together. Adds latency. |
+| `RELAY_LISTEN_LOOPBACK` | `false` | Accept game connections only from the same machine. |
+
+The `RELAY_UDP_UPDATE_MS` and `RELAY_LISTEN_LOOPBACK` settings must be real environment variables, not `.env` entries.
+
 ## Deployments that preserve rooms
 
 For the first production rollout, enable **initial_legacy_cutover** in the

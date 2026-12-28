@@ -1,138 +1,31 @@
-﻿using System.Security.Authentication;
-using JamesFrowen.SimpleWeb;
-
-namespace PurrLay;
+﻿namespace PurrLay;
 
 public class WebSockets : IDisposable
 {
-    private SimpleWebServer? _server;
+    private readonly AsyncWebSocketServer _server;
+    private int _disposed;
 
-    readonly TcpConfig _tcpConfig = new (noDelay: true, sendTimeout: 0, receiveTimeout: 0);
-
-    static readonly Dictionary<int, int> _localConnToGlobal = new();
-    static readonly Dictionary<int, int> _globalConnToLocal = new();
-    static readonly object _wsConnLock = new();
-
-    public int port { get; }
-    internal bool IsReady => !_disposed && _server is { Active: true };
-
-    private volatile bool _disposed;
+    public int port => _server.BoundPort;
+    internal bool IsReady => Volatile.Read(ref _disposed) == 0 && _server.IsActive;
 
     public WebSockets(int port)
     {
-        this.port = port;
-        var sslConfig = new SslConfig(false, null!, null!, SslProtocols.None);
-
-        _server = new SimpleWebServer(int.MaxValue, _tcpConfig, ushort.MaxValue, 5000, sslConfig);
-        _server.Start((ushort)port);
-        _server.onConnect += OnClientConnected;
-        _server.onDisconnect += OnClientDisconnectedFromServer;
-        _server.onData += OnServerReceivedData;
-
-        var thread = new Thread(Start);
-        thread.Start();
-    }
-
-    private void Start()
-    {
-        while (!_disposed)
-        {
-            try
-            {
-                Thread.Sleep(10);
-                try
-                {
-                    _server.ProcessMessageQueue();
-                }
-                catch (Exception e)
-                {
-                    Console.Error.WriteLine($"Error processing message queue: {e.Message}\n{e.StackTrace}");
-                }
-            }
-            catch
-            {
-                break;
-            }
-        }
-
-        Dispose();
-    }
-
-    private void OnClientConnected(int conn)
-    {
-        var global = Transport.ReserveConnId(false);
-        if (global == 0)
-        {
-            _server?.KickClient(conn);
-            return;
-        }
-        lock (_wsConnLock)
-        {
-            _localConnToGlobal[conn] = global;
-            _globalConnToLocal[global] = conn;
-        }
-    }
-
-    private static void OnClientDisconnectedFromServer(int connId)
-    {
-        try
-        {
-            int global;
-            lock (_wsConnLock)
-            {
-                if (!_localConnToGlobal.Remove(connId, out global))
-                    return;
-                _globalConnToLocal.Remove(global);
-            }
-            Transport.OnClientLeft(new PlayerInfo(global, false));
-        }
-        catch (Exception e)
-        {
-            Console.Error.WriteLine($"Error handling disconnect: {e.Message}\n{e.StackTrace}");
-        }
+        _server = new AsyncWebSocketServer(
+            port: port,
+            reserveConnId: static () => Transport.ReserveConnId(false),
+            onData: OnServerReceivedData,
+            onDisconnect: OnClientDisconnectedFromServer);
     }
 
     public void KickClient(int connId)
     {
-        int localId;
-        lock (_wsConnLock)
-        {
-            if (!_globalConnToLocal.TryGetValue(connId, out localId))
-                return;
-        }
-        _server?.KickClient(localId);
-    }
-
-    private static void OnServerReceivedData(int connId, ArraySegment<byte> data)
-    {
-        try
-        {
-            int globalId;
-            lock (_wsConnLock)
-            {
-                if (!_localConnToGlobal.TryGetValue(connId, out globalId))
-                    return;
-            }
-            Transport.OnServerReceivedData(new PlayerInfo(globalId, false), data);
-        }
-        catch (Exception e)
-        {
-            Console.Error.WriteLine($"Error handling data: {e.Message}\n{e.StackTrace}");
-        }
-    }
-
-    public void Dispose()
-    {
-        if (_disposed)
+        if (Volatile.Read(ref _disposed) != 0)
             return;
-
-        _disposed = true;
-
-        if (_server?.Active == false)
-            return;
-
-        _server?.Stop();
+        _server.KickClient(connId);
     }
+
+    /// <summary>How long ago anything last arrived from a connection. Null when it is gone.</summary>
+    internal TimeSpan? SilentFor(int connId) => _server.SilentFor(connId);
 
     public void SendOne(int connId, ReadOnlySpan<byte> segment)
     {
@@ -142,12 +35,55 @@ public class WebSockets : IDisposable
             return;
         }
 
-        int localId;
-        lock (_wsConnLock)
+        if (Volatile.Read(ref _disposed) != 0)
+            return;
+
+        _server.SendOne(connId, ReadOnlySpan<byte>.Empty, segment);
+    }
+
+    public void SendOne(int connId, ReadOnlySpan<byte> prefix, ReadOnlySpan<byte> segment)
+    {
+        if (prefix.IsEmpty && segment.IsEmpty)
         {
-            if (!_globalConnToLocal.TryGetValue(connId, out localId))
-                return;
+            Console.Error.WriteLine($"Trying to send empty segment?\n{Environment.StackTrace}");
+            return;
         }
-        _server?.SendOne(localId, segment);
+
+        if (Volatile.Read(ref _disposed) != 0)
+            return;
+
+        _server.SendOne(connId, prefix, segment);
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
+
+        _server.Dispose();
+    }
+
+    private static void OnServerReceivedData(int connId, ArraySegment<byte> data)
+    {
+        try
+        {
+            Transport.OnServerReceivedData(new PlayerInfo(connId, false), data);
+        }
+        catch (Exception e)
+        {
+            Console.Error.WriteLine($"Error handling data: {e.Message}\n{e.StackTrace}");
+        }
+    }
+
+    private static void OnClientDisconnectedFromServer(int connId)
+    {
+        try
+        {
+            Transport.OnClientLeft(new PlayerInfo(connId, false));
+        }
+        catch (Exception e)
+        {
+            Console.Error.WriteLine($"Error handling disconnect: {e.Message}\n{e.StackTrace}");
+        }
     }
 }

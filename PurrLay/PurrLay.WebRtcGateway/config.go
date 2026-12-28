@@ -14,6 +14,7 @@ const (
 	maxPayload         = 65535
 	setupTimeout       = 20 * time.Second
 	bridgeWriteTimeout = 10 * time.Second
+	bridgeDrainTimeout = 2 * time.Second
 )
 
 type config struct {

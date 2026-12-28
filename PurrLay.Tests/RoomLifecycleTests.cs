@@ -1,5 +1,8 @@
 extern alias balancer;
 
+using Newtonsoft.Json.Linq;
+using System.Text;
+using System.Net;
 using Xunit;
 using BalancerApi = balancer::PurrBalancer.HTTPRestAPI;
 
@@ -247,5 +250,34 @@ public sealed class RoomLifecycleTests
         await host.WaitForCountAsync(2);
         Assert.ThrowsAny<Exception>(() => Lobby.ClaimMigration(host.Name, migration.clientSecret!, "another-player", 0));
         Assert.Equal(migration.clientSecret, (string?)(await host.JoinAsync())["secret"]);
+    }
+
+    [Fact]
+    public async Task RoomSecretsAnswerOnlyTheBalancer()
+    {
+        await using var host = await RoomTestHost.StartAsync();
+        await Lobby.CreateRoom(host.Region, host.Name);
+        var clientSecret = host.CurrentRoom().clientSecret!;
+
+        // The relay's API endpoint is public (the balancer's /servers lists it).
+        // Without the shared secret nobody reads a room's client secret there:
+        foreach (var path in new[] { "/getJoinDetails", "/migration/current", "/migration/claim", "/allocate_ws" })
+        {
+            foreach (var presented in new[] { null, "", "PURRNE", "PURRNET-and-more", "PURRNÉT" })
+            {
+                var response = await HTTPRestAPI.OnRequest(new TestHttpRequest(path,
+                    ("name", host.Name), ("region", host.Region), ("internal_key_secret", presented), ("client_secret", clientSecret)));
+                Assert.Equal(HttpStatusCode.Unauthorized, response.status);
+                // No secret, and nothing about the secret (the old answer gave its length).
+                Assert.Equal("{\"error\":\"Unauthorized\"}", Encoding.UTF8.GetString(response.data));
+            }
+        }
+        Assert.Equal(clientSecret, host.CurrentRoom().clientSecret);
+
+        var direct = await HTTPRestAPI.OnRequest(new TestHttpRequest("/getJoinDetails", ("name", host.Name), ("internal_key_secret", "PURRNET")));
+        Assert.Equal(HttpStatusCode.OK, direct.status);
+        Assert.Equal(clientSecret, (string?)JObject.Parse(Encoding.UTF8.GetString(direct.data))["secret"]);
+        // Through the balancer, which sends the secret, a game sees no difference.
+        Assert.Equal(clientSecret, (string?)(await host.JoinAsync())["secret"]);
     }
 }

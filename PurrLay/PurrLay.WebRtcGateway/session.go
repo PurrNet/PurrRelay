@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pion/webrtc/v4"
@@ -19,6 +20,9 @@ type session struct {
 	bridge           net.Conn
 	done             chan struct{}
 	cleaned          chan struct{}
+	started          atomic.Bool
+	readerDone       chan struct{}
+	writerDone       chan struct{}
 	closeOnce        sync.Once
 	onClose          func(*session)
 	toBridge         *frameQueue
@@ -32,7 +36,7 @@ type session struct {
 }
 
 func newSession(pc *webrtc.PeerConnection, bridge net.Conn, onClose func(*session)) *session {
-	s := &session{pc: pc, bridge: bridge, done: make(chan struct{}), cleaned: make(chan struct{}), onClose: onClose, toBridge: newFrameQueue(), toBrowser: newFrameQueue(), channels: make(map[byte]*channelState), allOpen: make(chan struct{})}
+	s := &session{pc: pc, bridge: bridge, done: make(chan struct{}), cleaned: make(chan struct{}), readerDone: make(chan struct{}), writerDone: make(chan struct{}), onClose: onClose, toBridge: newFrameQueue(), toBrowser: newFrameQueue(), channels: make(map[byte]*channelState), allOpen: make(chan struct{})}
 	for _, delivery := range []byte{0, 1, 2, 4} {
 		s.channels[delivery] = &channelState{ready: make(chan struct{})}
 	}
@@ -46,6 +50,7 @@ func (s *session) start() {
 			s.close()
 		}
 	})
+	s.started.Store(true)
 	go s.readBridge()
 	go s.writeBridge()
 	go s.writeBrowser()
@@ -63,18 +68,39 @@ func (s *session) start() {
 
 func (s *session) close() {
 	s.closeOnce.Do(func() {
+		// What the browser said before it left still goes to the relay: writeBridge drains it after done.
+		s.toBridge.seal()
 		close(s.done)
-		_ = s.bridge.Close()
 		// Pion can invoke a callback from a goroutine that Close must join.
 		// Schedule its cleanup outside that callback to avoid self-deadlock.
+		pcClosed := make(chan struct{})
 		go func() {
+			defer close(pcClosed)
 			_ = s.pc.Close()
 			if s.onClose != nil {
 				s.onClose(s)
 			}
+		}()
+		go func() {
+			if s.started.Load() {
+				s.finishBridge()
+			}
+			_ = s.bridge.Close()
+			<-pcClosed
 			close(s.cleaned)
 		}()
 	})
+}
+
+// finishBridge lets the last frames reach the relay before the bridge closes. Closing a socket that still has
+// unread data resets it, which can discard what the relay has not read yet, so the reader empties it first.
+func (s *session) finishBridge() {
+	deadline := time.Now().Add(bridgeDrainTimeout)
+	_ = s.bridge.SetDeadline(deadline)
+	<-s.writerDone
+	if half, ok := s.bridge.(interface{ CloseWrite() error }); ok && half.CloseWrite() == nil {
+		<-s.readerDone
+	}
 }
 
 func deliveryForChannel(dc *webrtc.DataChannel) (byte, bool) {
@@ -166,11 +192,17 @@ func (s *session) receiveBrowser(delivery byte, message webrtc.DataChannelMessag
 }
 
 func (s *session) readBridge() {
+	defer close(s.readerDone)
 	defer s.close()
 	for {
 		f, err := readFrame(s.bridge)
 		if err != nil {
 			return
+		}
+		select {
+		case <-s.done:
+			continue // The browser is gone: only empty the socket
+		default:
 		}
 		if f.kind != frameData {
 			return
@@ -190,23 +222,35 @@ func (s *session) readBridge() {
 }
 
 func (s *session) writeBridge() {
+	defer close(s.writerDone)
 	defer s.close()
+	draining := false
 	for {
+		// Read before popping: a closed session's queue is sealed, so once empty it stays empty.
+		closing := false
 		select {
 		case <-s.done:
-			return
+			closing = true
 		default:
 		}
 		f, ok := s.toBridge.pop()
 		if !ok {
+			if closing {
+				return
+			}
 			select {
 			case <-s.done:
-				return
 			case <-s.toBridge.wake:
-				continue
 			}
+			continue
 		}
-		_ = s.bridge.SetWriteDeadline(time.Now().Add(bridgeWriteTimeout))
+		if !closing {
+			_ = s.bridge.SetWriteDeadline(time.Now().Add(bridgeWriteTimeout))
+		} else if !draining {
+			// One deadline for everything that is left, not one per frame.
+			draining = true
+			_ = s.bridge.SetWriteDeadline(time.Now().Add(bridgeDrainTimeout))
+		}
 		if err := writeFrame(s.bridge, f); err != nil {
 			return
 		}
